@@ -19,6 +19,7 @@ function makeConfig(): AppConfig {
     TEST_CONTROLS: false,
     RESERVATION_TTL_SECONDS: 420,
     GIFT_CLAIM_TTL_HOURS: 72,
+    SESSION_TTL_HOURS: 24,
   };
 }
 

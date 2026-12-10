@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { SystemClock } from './clock.js';
+import { ControllableClock, SystemClock } from './clock.js';
 import { loadConfig } from './config.js';
 import { runMigrations } from './db/migrate.js';
 import { createPool } from './db/pool.js';
@@ -17,7 +17,7 @@ async function readVersion(): Promise<string> {
 async function main(): Promise<void> {
   const config = loadConfig();
   const pool = createPool(config);
-  const clock = new SystemClock();
+  const clock = config.TEST_CONTROLS ? new ControllableClock() : new SystemClock();
   const version = await readVersion();
   const migrationsDir = path.resolve(import.meta.dirname, '../../../db/migrations');
 

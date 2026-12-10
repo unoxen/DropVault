@@ -2,6 +2,18 @@ import { ErrorCode, type ErrorBody } from '@dropvault/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { ZodError } from 'zod';
 
+export class AppError extends Error {
+  readonly statusCode: number;
+  readonly code: ErrorCode;
+
+  constructor(statusCode: number, code: ErrorCode, message: string) {
+    super(message);
+    this.name = 'AppError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
 function isPgBusyError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const pgCode = (err as { code?: string }).code;
@@ -31,6 +43,10 @@ export function registerErrorHandlers(
   options: { spaFallback?: (req: FastifyRequest, reply: FastifyReply) => unknown } = {},
 ): void {
   app.setErrorHandler((err: FastifyError | Error, req, reply) => {
+    if (err instanceof AppError) {
+      return sendError(reply, req.id, err.statusCode, err.code, err.message);
+    }
+
     if (err instanceof ZodError || (err as FastifyError).validation) {
       return sendError(reply, req.id, 400, ErrorCode.VALIDATION_FAILED, err.message);
     }

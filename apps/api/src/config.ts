@@ -32,6 +32,7 @@ const EnvSchema = z
     ),
     RESERVATION_TTL_SECONDS: z.coerce.number().int().positive().default(420),
     GIFT_CLAIM_TTL_HOURS: z.coerce.number().int().positive().default(72),
+    SESSION_TTL_HOURS: z.coerce.number().int().positive().default(24),
   })
   .superRefine((val, ctx) => {
     if (val.TEST_CONTROLS && val.APP_ENV === 'production') {

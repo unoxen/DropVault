@@ -103,6 +103,7 @@ describe.skipIf(!databaseUrl)('createPool and withTransaction integration', () =
       TEST_CONTROLS: false,
       RESERVATION_TTL_SECONDS: 420,
       GIFT_CLAIM_TTL_HOURS: 72,
+      SESSION_TTL_HOURS: 24,
     };
 
     const app = buildServer({ config, pool, clock: new SystemClock(), version: '0.1.0' });

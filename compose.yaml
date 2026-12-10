@@ -44,6 +44,7 @@ services:
       TEST_CONTROL_TOKEN: ${TEST_CONTROL_TOKEN:?run ./scripts/bootstrap.sh}
       RESERVATION_TTL_SECONDS: ${RESERVATION_TTL_SECONDS:-420}
       GIFT_CLAIM_TTL_HOURS: ${GIFT_CLAIM_TTL_HOURS:-72}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-24}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     healthcheck:
       test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3000/api/health || exit 1']
