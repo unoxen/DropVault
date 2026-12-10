@@ -191,4 +191,150 @@ describe('RefundWorker unit behavior', () => {
     await stopPromise;
     expect(stopped).toBe(true);
   });
+
+  it('aborts in-flight provider call on stop(), skips remaining rows without warning, and resets cleanly on restart', async () => {
+    const clock = new ControllableClock();
+    const pendingRows = [
+      { id: 'pay-1', order_id: 'ord-1', amount_cents: 1000 },
+      { id: 'pay-2', order_id: 'ord-2', amount_cents: 2000 },
+      { id: 'pay-3', order_id: 'ord-3', amount_cents: 3000 },
+    ];
+    let updatedIds: string[] = [];
+
+    const pool = {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes("WHERE status = 'refund_pending'")) {
+          return { rows: pendingRows, rowCount: pendingRows.length };
+        }
+        if (sql.startsWith('UPDATE payments')) {
+          const [id] = params as [string];
+          updatedIds.push(id);
+          return { rows: [{ id, order_id: `ord-${id}` }], rowCount: 1 };
+        }
+        throw new Error(`Unexpected SQL: ${sql}`);
+      }),
+    } as unknown as pg.Pool;
+
+    let row1EnteredResolve!: () => void;
+    const row1Entered = new Promise<void>((r) => {
+      row1EnteredResolve = r;
+    });
+    const observedSignals: AbortSignal[] = [];
+
+    const provider: RefundProviderClient = {
+      refundPayment: vi.fn(({ paymentId, signal }) => {
+        if (signal) {
+          observedSignals.push(signal);
+        }
+        if (paymentId === 'pay-1' && observedSignals.length === 1) {
+          row1EnteredResolve();
+          return new Promise<{ refundRef: string }>((_resolve, reject) => {
+            signal?.addEventListener(
+              'abort',
+              () => {
+                reject(signal.reason ?? new Error('aborted'));
+              },
+              { once: true },
+            );
+          });
+        }
+        return Promise.resolve({ refundRef: `ref_${paymentId}` });
+      }),
+    };
+
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const worker = new RefundWorker({
+      pool,
+      clock,
+      provider,
+      logger,
+      intervalMs: 60_000,
+    });
+
+    worker.start();
+    const tickPromise = worker.tick();
+    await row1Entered;
+
+    expect(observedSignals).toHaveLength(1);
+    expect(observedSignals[0]!.aborted).toBe(false);
+
+    const startMs = performance.now();
+    await worker.stop();
+    const stopElapsedMs = performance.now() - startMs;
+    const tickResult = await tickPromise;
+
+    expect(stopElapsedMs).toBeLessThan(500);
+    expect(observedSignals[0]!.aborted).toBe(true);
+    expect(provider.refundPayment).toHaveBeenCalledTimes(1);
+    expect(updatedIds).toEqual([]);
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(tickResult).toEqual({ processed: 0, refunded: 0, failed: 0 });
+
+    // Restarting resets stopping/AbortController so subsequent batches proceed normally.
+    worker.start();
+    const nextResult = await worker.tick();
+    expect(nextResult).toEqual({ processed: 3, refunded: 3, failed: 0 });
+    expect(observedSignals[1]!.aborted).toBe(false);
+    expect(updatedIds).toEqual(['pay-1', 'pay-2', 'pay-3']);
+    await worker.stop();
+  });
+
+  it('HttpRefundProviderClient.refundPayment aborts promptly when caller signal aborts', async () => {
+    let fetchSignal: AbortSignal | undefined;
+    let fetchEnteredResolve!: () => void;
+    const fetchEntered = new Promise<void>((r) => {
+      fetchEnteredResolve = r;
+    });
+
+    const fetchStub = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+      fetchSignal = init?.signal ?? undefined;
+      fetchEnteredResolve();
+      return new Promise<Response>((_resolve, reject) => {
+        if (fetchSignal?.aborted) {
+          reject(fetchSignal.reason ?? new Error('aborted'));
+          return;
+        }
+        fetchSignal?.addEventListener(
+          'abort',
+          () => {
+            reject(fetchSignal?.reason ?? new Error('aborted'));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = fetchStub as typeof fetch;
+    try {
+      const client = new HttpRefundProviderClient({
+        baseUrl: 'http://payments-mock:4000',
+        apiKey: 'secret-provider-key-32-characters!!',
+        timeoutMs: 30_000,
+      });
+
+      const callerController = new AbortController();
+      const pending = client.refundPayment({
+        paymentId: '11111111-1111-4111-8111-111111111111',
+        amountCents: 2500,
+        requestId: 'req-abort',
+        signal: callerController.signal,
+      });
+
+      await fetchEntered;
+      expect(fetchSignal).toBeDefined();
+      expect(fetchSignal?.aborted).toBe(false);
+
+      const abortReason = new Error('shutdown abort');
+      const startMs = performance.now();
+      callerController.abort(abortReason);
+
+      await expect(pending).rejects.toThrow('shutdown abort');
+      expect(performance.now() - startMs).toBeLessThan(500);
+      expect(fetchSignal?.aborted).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

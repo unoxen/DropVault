@@ -8,6 +8,7 @@ export interface RefundProviderClient {
     paymentId: string;
     amountCents: number;
     requestId: string;
+    signal?: AbortSignal;
   }): Promise<{ refundRef: string }>;
 }
 
@@ -26,6 +27,7 @@ export class HttpRefundProviderClient implements RefundProviderClient {
     paymentId: string;
     amountCents: number;
     requestId: string;
+    signal?: AbortSignal;
   }): Promise<{ refundRef: string }> {
     const res = await fetch(`${this.baseUrl}/refunds`, {
       method: 'POST',
@@ -39,7 +41,9 @@ export class HttpRefundProviderClient implements RefundProviderClient {
         paymentId: params.paymentId,
         amountCents: params.amountCents,
       }),
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: params.signal
+        ? AbortSignal.any([params.signal, AbortSignal.timeout(this.timeoutMs)])
+        : AbortSignal.timeout(this.timeoutMs),
     });
 
     if (!res.ok) {
@@ -82,6 +86,8 @@ export class RefundWorker {
 
   private timer: NodeJS.Timeout | null = null;
   private enabled = false;
+  private stopping = false;
+  private stopController = new AbortController();
   private inFlight: Promise<RefundBatchResult> | null = null;
 
   constructor(options: RefundWorkerOptions) {
@@ -109,10 +115,15 @@ export class RefundWorker {
     );
 
     const rows = pendingRes.rows;
+    let processed = 0;
     let refunded = 0;
     let failed = 0;
 
     for (const row of rows) {
+      if (this.stopping) {
+        break;
+      }
+
       let refundRef: string;
       try {
         // Step 2: outbound HTTP with zero DB connection held.
@@ -120,9 +131,14 @@ export class RefundWorker {
           paymentId: row.id,
           amountCents: row.amount_cents,
           requestId: randomUUID(),
+          signal: this.stopController.signal,
         });
         refundRef = resp.refundRef;
       } catch (err) {
+        if (this.stopping || this.stopController.signal.aborted) {
+          break;
+        }
+        processed += 1;
         failed += 1;
         this.logger.warn(
           { err, paymentId: row.id, orderId: row.order_id },
@@ -130,6 +146,8 @@ export class RefundWorker {
         );
         continue;
       }
+
+      processed += 1;
 
       // Step 3: short conditional UPDATE after provider confirms refund.
       const now = this.clock.now();
@@ -157,7 +175,7 @@ export class RefundWorker {
     }
 
     return {
-      processed: rows.length,
+      processed,
       refunded,
       failed,
     };
@@ -193,6 +211,10 @@ export class RefundWorker {
   }
 
   start(): void {
+    this.stopping = false;
+    if (this.stopController.signal.aborted) {
+      this.stopController = new AbortController();
+    }
     this.enabled = true;
     if (this.timer) return;
     this.timer = setInterval(() => {
@@ -202,11 +224,13 @@ export class RefundWorker {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
     this.enabled = false;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.stopController.abort();
     if (this.inFlight) {
       await this.inFlight.catch(() => {});
     }
