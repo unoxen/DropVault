@@ -88,6 +88,7 @@ services:
       PAYMENTS_URL: http://payments-mock:4000
       TEST_CONTROL_TOKEN: ${TEST_CONTROL_TOKEN:?run ./scripts/bootstrap.sh}
       PROVIDER_API_KEY: ${PROVIDER_API_KEY:?run ./scripts/bootstrap.sh}
+      PROOF_REPEAT: ${PROOF_REPEAT:-1}
     command: ['pnpm', '--filter', '@dropvault/proof-tests', 'test']
 
 volumes:
