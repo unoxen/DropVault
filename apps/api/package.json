@@ -8,7 +8,8 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node --enable-source-maps dist/main.js",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "seed": "tsx --conditions=@dropvault/source --env-file-if-exists=../../.env src/seed.ts"
   },
   "dependencies": {
     "@dropvault/shared": "workspace:*",

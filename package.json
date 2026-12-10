@@ -14,7 +14,8 @@
     "test": "pnpm -r --filter '!@dropvault/proof-tests' test",
     "test:proof": "pnpm --filter @dropvault/proof-tests test",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "seed": "pnpm --filter @dropvault/api seed"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

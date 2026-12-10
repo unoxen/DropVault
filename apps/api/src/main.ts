@@ -4,6 +4,7 @@ import { SystemClock } from './clock.js';
 import { loadConfig } from './config.js';
 import { runMigrations } from './db/migrate.js';
 import { createPool } from './db/pool.js';
+import { seedDatabase } from './db/seed.js';
 import { buildServer } from './http/server.js';
 
 async function readVersion(): Promise<string> {
@@ -23,6 +24,7 @@ async function main(): Promise<void> {
   const app = buildServer({ config, pool, clock, version });
 
   await runMigrations(pool, migrationsDir, app.log);
+  await seedDatabase(pool, clock, { logger: app.log });
 
   let closing = false;
   const shutdown = async (signal: string) => {
