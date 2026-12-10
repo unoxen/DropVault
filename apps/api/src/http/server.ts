@@ -10,6 +10,12 @@ import type pg from 'pg';
 import { registerSessionHook } from '../auth/middleware.js';
 import type { Clock } from '../clock.js';
 import type { AppConfig } from '../config.js';
+import {
+  HttpRefundProviderClient,
+  RefundWorker,
+  type RefundProviderClient,
+} from '../jobs/refunds.js';
+import { ReservationSweeper } from '../jobs/sweeper.js';
 import { registerAdminRoutes } from '../routes/admin.js';
 import { registerAuthRoutes } from '../routes/auth.js';
 import { registerCatalogRoutes } from '../routes/catalog.js';
@@ -25,6 +31,18 @@ export interface ServerDeps {
   clock: Clock;
   version: string;
   loggerStream?: Writable;
+  refundProvider?: RefundProviderClient;
+}
+
+export interface ServerWorkers {
+  sweeper: ReservationSweeper;
+  refundWorker: RefundWorker;
+}
+
+const serverWorkersMap = new WeakMap<FastifyInstance, ServerWorkers>();
+
+export function getServerWorkers(app: FastifyInstance): ServerWorkers | undefined {
+  return serverWorkersMap.get(app);
 }
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
@@ -52,6 +70,26 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       const candidate = Array.isArray(raw) ? raw[0] : raw;
       return candidate && UUID_RE.test(candidate) ? candidate : randomUUID();
     },
+  });
+
+  const sweeper = new ReservationSweeper({ pool, clock, logger: app.log });
+  const refundProvider =
+    deps.refundProvider ??
+    new HttpRefundProviderClient({
+      baseUrl: config.PAYMENTS_INTERNAL_URL,
+      apiKey: config.PROVIDER_API_KEY,
+    });
+  const refundWorker = new RefundWorker({
+    pool,
+    clock,
+    provider: refundProvider,
+    logger: app.log,
+  });
+  serverWorkersMap.set(app, { sweeper, refundWorker });
+
+  app.addHook('onClose', async () => {
+    await sweeper.stop();
+    await refundWorker.stop();
   });
 
   app.register(fastifyCookie);

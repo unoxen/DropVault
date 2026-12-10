@@ -7,7 +7,7 @@ import { loadConfig, type AppConfig } from './config.js';
 import { runMigrations, type MigrationLogger } from './db/migrate.js';
 import { createPool } from './db/pool.js';
 import { seedDatabase, type SeedOptions, type SeedResult } from './db/seed.js';
-import { buildServer } from './http/server.js';
+import { buildServer, getServerWorkers } from './http/server.js';
 
 async function readVersion(): Promise<string> {
   const pkgPath = path.resolve(import.meta.dirname, '../package.json');
@@ -72,6 +72,9 @@ async function main(): Promise<void> {
   const version = await readVersion();
   const migrationsDir = path.resolve(import.meta.dirname, '../../../db/migrations');
   const { app, pool } = await bootstrapApp({ config, version, migrationsDir });
+  const workers = getServerWorkers(app);
+  workers?.sweeper.start();
+  workers?.refundWorker.start();
 
   let closing = false;
   const shutdown = async (signal: string) => {
