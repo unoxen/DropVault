@@ -12,16 +12,45 @@ const EnvSchema = z.object({
 
 export type PaymentsMockConfig = z.infer<typeof EnvSchema>;
 
+export interface ConfigIssue {
+  key: string;
+  reason: string;
+}
+
+export class ConfigError extends Error {
+  readonly issues: ConfigIssue[];
+
+  constructor(issues: ConfigIssue[]) {
+    super(`Invalid configuration: ${issues.map((i) => `${i.key} (${i.reason})`).join('; ')}`);
+    this.name = 'ConfigError';
+    this.issues = issues;
+  }
+}
+
+export function parseConfig(env: Record<string, string | undefined>): PaymentsMockConfig {
+  const result = EnvSchema.safeParse(env);
+  if (!result.success) {
+    const issues: ConfigIssue[] = result.error.issues.map((issue) => ({
+      key: issue.path.length > 0 ? issue.path.join('.') : 'ENV',
+      reason: issue.message,
+    }));
+    throw new ConfigError(issues);
+  }
+  return result.data;
+}
+
 export function loadConfig(
   env: Record<string, string | undefined> = process.env,
 ): PaymentsMockConfig {
-  const result = EnvSchema.safeParse(env);
-  if (!result.success) {
-    for (const issue of result.error.issues) {
-      const key = issue.path.length > 0 ? issue.path.join('.') : 'ENV';
-      console.error(`Invalid env ${key}: ${issue.message}`);
+  try {
+    return parseConfig(env);
+  } catch (err) {
+    if (err instanceof ConfigError) {
+      for (const issue of err.issues) {
+        console.error(`Invalid env ${issue.key}: ${issue.reason}`);
+      }
+      process.exit(1);
     }
-    process.exit(1);
+    throw err;
   }
-  return result.data;
 }

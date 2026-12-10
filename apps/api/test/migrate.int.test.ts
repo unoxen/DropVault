@@ -7,8 +7,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runMigrations } from '../src/db/migrate.js';
 
 const databaseUrl = process.env.DATABASE_URL;
+const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
 
 if (!databaseUrl) {
+  if (requireDb) {
+    throw new Error('migrate.int.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true');
+  }
   console.warn('Skipping migrate.int.test.ts: DATABASE_URL is unset');
 }
 
@@ -16,7 +20,13 @@ describe.skipIf(!databaseUrl)('runMigrations integration', () => {
   const tempDbName = `dropvault_migrate_${randomUUID().replace(/-/g, '')}`;
   let adminPool: pg.Pool;
   let testPool: pg.Pool;
-  let fixturesDir: string;
+  const dirsToClean: string[] = [];
+
+  async function createFixturesDir(): Promise<string> {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'dropvault-migrations-'));
+    dirsToClean.push(dir);
+    return dir;
+  }
 
   beforeAll(async () => {
     adminPool = new pg.Pool({ connectionString: databaseUrl });
@@ -24,17 +34,7 @@ describe.skipIf(!databaseUrl)('runMigrations integration', () => {
 
     const targetUrl = new URL(databaseUrl!);
     targetUrl.pathname = `/${tempDbName}`;
-    testPool = new pg.Pool({ connectionString: targetUrl.toString(), max: 5 });
-
-    fixturesDir = await mkdtemp(path.join(os.tmpdir(), 'dropvault-migrations-'));
-    await writeFile(
-      path.join(fixturesDir, '001_create_items.sql'),
-      'CREATE TABLE test_items (id int primary key);',
-    );
-    await writeFile(
-      path.join(fixturesDir, '002_add_name.sql'),
-      'ALTER TABLE test_items ADD COLUMN name text;',
-    );
+    testPool = new pg.Pool({ connectionString: targetUrl.toString(), max: 10 });
   });
 
   afterAll(async () => {
@@ -43,36 +43,80 @@ describe.skipIf(!databaseUrl)('runMigrations integration', () => {
       await adminPool.query(`DROP DATABASE IF EXISTS "${tempDbName}" WITH (FORCE)`).catch(() => {});
       await adminPool.end().catch(() => {});
     }
-    if (fixturesDir) {
-      await rm(fixturesDir, { recursive: true, force: true }).catch(() => {});
-    }
+    await Promise.all(
+      dirsToClean.map((d) => rm(d, { recursive: true, force: true }).catch(() => {})),
+    );
   });
 
-  it('applies pending migrations, is idempotent, handles concurrent runs, and rejects checksum changes', async () => {
-    const first = await runMigrations(testPool, fixturesDir);
+  it('returns empty array for missing or empty migrations directory', async () => {
+    const emptyDir = await createFixturesDir();
+    await expect(runMigrations(testPool, emptyDir)).resolves.toEqual([]);
+    await expect(runMigrations(testPool, path.join(emptyDir, 'nonexistent'))).resolves.toEqual([]);
+  });
+
+  it('applies pending migrations in lexicographic order and is idempotent', async () => {
+    const dir = await createFixturesDir();
+    // Write 002 before 001 to verify lexicographic ordering regardless of creation time
+    await writeFile(
+      path.join(dir, '002_add_name.sql'),
+      'ALTER TABLE test_items ADD COLUMN name text;',
+    );
+    await writeFile(
+      path.join(dir, '001_create_items.sql'),
+      'CREATE TABLE test_items (id int primary key);',
+    );
+
+    const first = await runMigrations(testPool, dir);
     expect(first).toEqual(['001_create_items.sql', '002_add_name.sql']);
 
-    const second = await runMigrations(testPool, fixturesDir);
+    const second = await runMigrations(testPool, dir);
     expect(second).toEqual([]);
+  });
 
-    // Concurrent runs on a fresh migration file should both succeed with the file applied once
+  it('handles 5 concurrent runs on a pending migration safely', async () => {
+    const dir = await createFixturesDir();
     await writeFile(
-      path.join(fixturesDir, '003_concurrent.sql'),
+      path.join(dir, '003_concurrent.sql'),
       'CREATE TABLE test_concurrent (id int primary key);',
     );
 
-    const [runA, runB] = await Promise.all([
-      runMigrations(testPool, fixturesDir),
-      runMigrations(testPool, fixturesDir),
-    ]);
-    const totalApplied = [...runA, ...runB];
+    const runs = await Promise.all(Array.from({ length: 5 }, () => runMigrations(testPool, dir)));
+    const totalApplied = runs.flat();
     expect(totalApplied).toEqual(['003_concurrent.sql']);
+  });
 
-    // Mutate an already-applied file and expect checksum failure
+  it('rejects checksum changes on an already-applied migration', async () => {
+    const dir = await createFixturesDir();
     await writeFile(
-      path.join(fixturesDir, '001_create_items.sql'),
-      'CREATE TABLE test_items (id int primary key, extra int);',
+      path.join(dir, '004_checksum.sql'),
+      'CREATE TABLE test_checksum (id int primary key);',
     );
-    await expect(runMigrations(testPool, fixturesDir)).rejects.toThrow(/checksum mismatch/i);
+    await expect(runMigrations(testPool, dir)).resolves.toEqual(['004_checksum.sql']);
+
+    await writeFile(
+      path.join(dir, '004_checksum.sql'),
+      'CREATE TABLE test_checksum (id int primary key, extra int);',
+    );
+    await expect(runMigrations(testPool, dir)).rejects.toThrow(/checksum mismatch/i);
+  });
+
+  it('rolls back partial DDL atomically when a migration fails midway', async () => {
+    const dir = await createFixturesDir();
+    await writeFile(
+      path.join(dir, '005_failing.sql'),
+      'CREATE TABLE should_not_exist (id int primary key); SELECT * FROM definitely_missing_table;',
+    );
+
+    await expect(runMigrations(testPool, dir)).rejects.toThrow();
+
+    const tableCheck = await testPool.query<{ exists: boolean }>(
+      `SELECT to_regclass('public.should_not_exist') IS NOT NULL AS exists`,
+    );
+    expect(tableCheck.rows[0]!.exists).toBe(false);
+
+    const migCheck = await testPool.query<{ c: string }>(
+      `SELECT count(*)::text AS c FROM schema_migrations WHERE version = '005_failing.sql'`,
+    );
+    expect(Number(migCheck.rows[0]!.c)).toBe(0);
   });
 });

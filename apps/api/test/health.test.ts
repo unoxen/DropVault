@@ -1,14 +1,40 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { ErrorBody, HealthResponse } from '@dropvault/shared';
 import pg from 'pg';
 import { afterAll, describe, expect, it } from 'vitest';
-import { SystemClock } from '../src/clock.js';
+import type { Clock } from '../src/clock.js';
 import type { AppConfig } from '../src/config.js';
 import { createPool } from '../src/db/pool.js';
 import { buildServer } from '../src/http/server.js';
 
 const databaseUrl = process.env.DATABASE_URL;
+const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
 
-function makeConfig(): AppConfig {
+if (!databaseUrl && requireDb) {
+  throw new Error('health.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true');
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+class FixedClock implements Clock {
+  constructor(
+    private readonly fixedNow: Date,
+    private readonly offset = 0,
+  ) {}
+
+  now(): Date {
+    return new Date(this.fixedNow.getTime());
+  }
+
+  offsetMs(): number {
+    return this.offset;
+  }
+}
+
+function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     APP_ENV: 'local',
     PORT: 3000,
@@ -21,78 +47,153 @@ function makeConfig(): AppConfig {
     TEST_CONTROLS: false,
     RESERVATION_TTL_SECONDS: 420,
     GIFT_CLAIM_TTL_HOURS: 72,
+    ...overrides,
   };
 }
 
-describe('GET /api/health and error envelope', () => {
+const failingPool = {
+  query: async () => {
+    throw new Error('ECONNREFUSED');
+  },
+} as unknown as pg.Pool;
+
+describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
   const poolsToClose: pg.Pool[] = [];
+  const tempDirs: string[] = [];
 
   afterAll(async () => {
     await Promise.all(poolsToClose.map((p) => p.end().catch(() => {})));
+    await Promise.all(tempDirs.map((d) => rm(d, { recursive: true, force: true }).catch(() => {})));
   });
 
-  it.skipIf(!databaseUrl)('returns 200 with HealthResponse when DB is up', async () => {
-    const config = makeConfig();
-    const pool = createPool(config);
-    poolsToClose.push(pool);
-    const app = buildServer({ config, pool, clock: new SystemClock(), version: '0.1.0' });
+  it.skipIf(!databaseUrl)(
+    'returns 200 with deterministic Clock time/offset when DB is up',
+    async () => {
+      const config = makeConfig();
+      const pool = createPool(config);
+      poolsToClose.push(pool);
 
-    const res = await app.inject({ method: 'GET', url: '/api/health' });
-    expect(res.statusCode).toBe(200);
-    expect(res.headers['cache-control']).toBe('no-store');
-    expect(res.headers['x-request-id']).toBeTruthy();
+      const fixedTime = new Date('2026-07-01T10:20:30.000Z');
+      const clock = new FixedClock(fixedTime, 45_000);
+      const app = buildServer({ config, pool, clock, version: '0.1.0' });
 
-    const parsed = HealthResponse.safeParse(res.json());
-    expect(parsed.success).toBe(true);
-    if (parsed.success) {
-      expect(parsed.data.status).toBe('ok');
-      expect(parsed.data.db).toBe('up');
-      expect(parsed.data.clockOffsetMs).toBe(0);
-    }
-    await app.close();
-  });
+      const res = await app.inject({ method: 'GET', url: '/api/health' });
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.headers['x-request-id']).toMatch(UUID_RE);
 
-  it('returns 503 with db: down when DB is unreachable', async () => {
-    const config = makeConfig();
-    const downPool = new pg.Pool({
-      connectionString: 'postgres://dropvault:invalid@127.0.0.1:59999/dropvault',
-      connectionTimeoutMillis: 500,
+      const parsed = HealthResponse.parse(res.json());
+      expect(parsed.status).toBe('ok');
+      expect(parsed.db).toBe('up');
+      expect(parsed.serverTime).toBe(fixedTime.toISOString());
+      expect(parsed.clockOffsetMs).toBe(45_000);
+      expect(parsed.version).toBe('0.1.0');
+      await app.close();
+    },
+  );
+
+  it('returns 503 with db: down and no-store when DB query fails', async () => {
+    const fixedTime = new Date('2026-07-01T10:20:30.000Z');
+    const app = buildServer({
+      config: makeConfig(),
+      pool: failingPool,
+      clock: new FixedClock(fixedTime, 0),
+      version: '0.1.0',
     });
-    poolsToClose.push(downPool);
-    const app = buildServer({ config, pool: downPool, clock: new SystemClock(), version: '0.1.0' });
 
     const res = await app.inject({ method: 'GET', url: '/api/health' });
     expect(res.statusCode).toBe(503);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.headers['x-request-id']).toMatch(UUID_RE);
 
-    const parsed = HealthResponse.safeParse(res.json());
-    expect(parsed.success).toBe(true);
-    if (parsed.success) {
-      expect(parsed.data.status).toBe('degraded');
-      expect(parsed.data.db).toBe('down');
-    }
+    const parsed = HealthResponse.parse(res.json());
+    expect(parsed.status).toBe('degraded');
+    expect(parsed.db).toBe('down');
+    expect(parsed.serverTime).toBe(fixedTime.toISOString());
     await app.close();
   });
 
-  it('returns 404 ErrorBody with matching requestId on unknown /api/* route', async () => {
-    const config = makeConfig();
-    const pool = new pg.Pool({
-      connectionString: 'postgres://dropvault:invalid@127.0.0.1:59999/dropvault',
-      connectionTimeoutMillis: 500,
+  it('echoes valid UUID x-request-id and replaces malformed x-request-id', async () => {
+    const app = buildServer({
+      config: makeConfig(),
+      pool: failingPool,
+      clock: new FixedClock(new Date('2026-07-01T10:20:30.000Z')),
+      version: '0.1.0',
     });
-    poolsToClose.push(pool);
-    const app = buildServer({ config, pool, clock: new SystemClock(), version: '0.1.0' });
 
-    const res = await app.inject({ method: 'GET', url: '/api/x' });
-    expect(res.statusCode).toBe(404);
-    const headerReqId = res.headers['x-request-id'];
-    expect(headerReqId).toBeTruthy();
+    const clientReqId = randomUUID();
+    const validRes = await app.inject({
+      method: 'GET',
+      url: '/api/x',
+      headers: { 'x-request-id': clientReqId },
+    });
+    expect(validRes.statusCode).toBe(404);
+    expect(validRes.headers['cache-control']).toBe('no-store');
+    expect(validRes.headers['x-request-id']).toBe(clientReqId);
+    const validBody = ErrorBody.parse(validRes.json());
+    expect(validBody.code).toBe('NOT_FOUND');
+    expect(validBody.requestId).toBe(clientReqId);
 
-    const parsed = ErrorBody.safeParse(res.json());
-    expect(parsed.success).toBe(true);
-    if (parsed.success) {
-      expect(parsed.data.code).toBe('NOT_FOUND');
-      expect(parsed.data.requestId).toBe(headerReqId);
-    }
+    const invalidRes = await app.inject({
+      method: 'GET',
+      url: '/api/x',
+      headers: { 'x-request-id': 'not-a-valid-uuid\r\ninjected' },
+    });
+    expect(invalidRes.statusCode).toBe(404);
+    const generatedId = String(invalidRes.headers['x-request-id']);
+    expect(generatedId).toMatch(UUID_RE);
+    expect(generatedId).not.toContain('not-a-valid-uuid');
+    const invalidBody = ErrorBody.parse(invalidRes.json());
+    expect(invalidBody.requestId).toBe(generatedId);
+
+    await app.close();
+  });
+
+  it('serves SPA assets with immutable cache, index.html with no-cache, and keeps /api 404 as JSON', async () => {
+    const webDir = await mkdtemp(path.join(os.tmpdir(), 'dropvault-web-'));
+    tempDirs.push(webDir);
+    await mkdir(path.join(webDir, 'assets'), { recursive: true });
+    await writeFile(path.join(webDir, 'index.html'), '<!doctype html><div id="root"></div>');
+    await writeFile(path.join(webDir, 'assets', 'app-abc123.js'), 'console.log("ok");');
+
+    const app = buildServer({
+      config: makeConfig({ WEB_DIST_DIR: webDir }),
+      pool: failingPool,
+      clock: new FixedClock(new Date('2026-07-01T10:20:30.000Z')),
+      version: '0.1.0',
+    });
+
+    const assetRes = await app.inject({ method: 'GET', url: '/assets/app-abc123.js' });
+    expect(assetRes.statusCode).toBe(200);
+    expect(assetRes.headers['cache-control']).toBe('public, max-age=31536000, immutable');
+
+    const rootRes = await app.inject({
+      method: 'GET',
+      url: '/',
+      headers: { accept: 'text/html' },
+    });
+    expect(rootRes.statusCode).toBe(200);
+    expect(rootRes.headers['cache-control']).toBe('no-cache');
+    expect(rootRes.body).toContain('<div id="root">');
+
+    const spaRouteRes = await app.inject({
+      method: 'GET',
+      url: '/drops/aether-rift',
+      headers: { accept: 'text/html' },
+    });
+    expect(spaRouteRes.statusCode).toBe(200);
+    expect(spaRouteRes.headers['cache-control']).toBe('no-cache');
+    expect(spaRouteRes.body).toContain('<div id="root">');
+
+    const apiNotFound = await app.inject({
+      method: 'GET',
+      url: '/api/missing',
+      headers: { accept: 'text/html' },
+    });
+    expect(apiNotFound.statusCode).toBe(404);
+    expect(apiNotFound.headers['cache-control']).toBe('no-store');
+    expect(ErrorBody.parse(apiNotFound.json()).code).toBe('NOT_FOUND');
+
     await app.close();
   });
 });

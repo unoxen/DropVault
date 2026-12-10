@@ -7,7 +7,8 @@
     "dev": "tsx watch --conditions=@dropvault/source --env-file-if-exists=../../.env --inspect=9230 src/main.ts",
     "build": "tsc -p tsconfig.build.json",
     "start": "node --enable-source-maps dist/main.js",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --conditions=@dropvault/source --test test/*.test.ts"
   },
   "dependencies": {
     "fastify": "^5.2.1",

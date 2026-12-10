@@ -12,7 +12,7 @@ const validEnv = {
 };
 
 describe('parseConfig', () => {
-  it('accepts a valid local configuration', () => {
+  it('accepts a valid local configuration and applies defaults', () => {
     const cfg = parseConfig(validEnv);
     expect(cfg.APP_ENV).toBe('local');
     expect(cfg.PORT).toBe(3000);
@@ -34,6 +34,27 @@ describe('parseConfig', () => {
     }
   });
 
+  it('rejects short secrets (31 chars) without leaking secret values in error messages', () => {
+    const leakedSecret = 'super-secret-value-31-chars-len';
+    expect(leakedSecret).toHaveLength(31);
+
+    try {
+      parseConfig({
+        ...validEnv,
+        WEBHOOK_SECRET: leakedSecret,
+        PROVIDER_API_KEY: 'another-short-key',
+      });
+      expect.fail('Expected ConfigError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConfigError);
+      const cfgErr = err as ConfigError;
+      expect(cfgErr.issues.some((i) => i.key === 'WEBHOOK_SECRET')).toBe(true);
+      expect(cfgErr.issues.some((i) => i.key === 'PROVIDER_API_KEY')).toBe(true);
+      expect(cfgErr.message).not.toContain(leakedSecret);
+      expect(cfgErr.message).not.toContain('another-short-key');
+    }
+  });
+
   it('refuses TEST_CONTROLS=true when APP_ENV=production', () => {
     expect(() =>
       parseConfig({
@@ -52,5 +73,25 @@ describe('parseConfig', () => {
         TEST_CONTROLS: 'true',
       }),
     ).toThrow(ConfigError);
+  });
+
+  it('handles booleanString edge cases and numeric range boundaries', () => {
+    // Empty string defaults TEST_CONTROLS to false
+    expect(parseConfig({ ...validEnv, TEST_CONTROLS: '' }).TEST_CONTROLS).toBe(false);
+
+    // Invalid boolean string rejected
+    expect(() => parseConfig({ ...validEnv, TEST_CONTROLS: 'yes' })).toThrow(ConfigError);
+
+    // PORT boundaries
+    expect(parseConfig({ ...validEnv, PORT: '1' }).PORT).toBe(1);
+    expect(parseConfig({ ...validEnv, PORT: '65535' }).PORT).toBe(65535);
+    expect(() => parseConfig({ ...validEnv, PORT: '0' })).toThrow(ConfigError);
+    expect(() => parseConfig({ ...validEnv, PORT: '65536' })).toThrow(ConfigError);
+
+    // DB_POOL_MAX boundaries
+    expect(parseConfig({ ...validEnv, DB_POOL_MAX: '1' }).DB_POOL_MAX).toBe(1);
+    expect(parseConfig({ ...validEnv, DB_POOL_MAX: '200' }).DB_POOL_MAX).toBe(200);
+    expect(() => parseConfig({ ...validEnv, DB_POOL_MAX: '0' })).toThrow(ConfigError);
+    expect(() => parseConfig({ ...validEnv, DB_POOL_MAX: '201' })).toThrow(ConfigError);
   });
 });

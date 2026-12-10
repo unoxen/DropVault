@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import pg from 'pg';
 import { z } from 'zod';
 import { SystemClock } from './clock.js';
@@ -10,24 +11,63 @@ const SeedEnvSchema = z.object({
   APP_ENV: z.enum(['local', 'production']).default('local'),
 });
 
-async function main(): Promise<void> {
-  const parsed = SeedEnvSchema.safeParse(process.env);
+export interface SeedCliOptions {
+  databaseUrl: string;
+  appEnv: 'local' | 'production';
+  reset: boolean;
+}
+
+export class SeedCliError extends Error {
+  readonly lines: string[];
+
+  constructor(lines: string[]) {
+    super(lines.join('; '));
+    this.name = 'SeedCliError';
+    this.lines = lines;
+  }
+}
+
+export function parseSeedCliOptions(
+  env: Record<string, string | undefined>,
+  argv: readonly string[],
+): SeedCliOptions {
+  const parsed = SeedEnvSchema.safeParse(env);
   if (!parsed.success) {
-    for (const issue of parsed.error.issues) {
+    const lines = parsed.error.issues.map((issue) => {
       const key = issue.path.length > 0 ? issue.path.join('.') : 'ENV';
-      console.error(`Invalid env ${key}: ${issue.message}`);
-    }
-    process.exit(1);
+      return `Invalid env ${key}: ${issue.message}`;
+    });
+    throw new SeedCliError(lines);
   }
 
-  const reset = process.argv.includes('--reset');
+  const reset = argv.includes('--reset');
   if (reset && parsed.data.APP_ENV === 'production') {
-    console.error('Refusing to run seed --reset when APP_ENV=production');
-    process.exit(1);
+    throw new SeedCliError(['Refusing to run seed --reset when APP_ENV=production']);
+  }
+
+  return {
+    databaseUrl: parsed.data.DATABASE_URL,
+    appEnv: parsed.data.APP_ENV,
+    reset,
+  };
+}
+
+async function main(): Promise<void> {
+  let options: SeedCliOptions;
+  try {
+    options = parseSeedCliOptions(process.env, process.argv);
+  } catch (err) {
+    if (err instanceof SeedCliError) {
+      for (const line of err.lines) {
+        console.error(line);
+      }
+      process.exit(1);
+    }
+    throw err;
   }
 
   const pool = new pg.Pool({
-    connectionString: parsed.data.DATABASE_URL,
+    connectionString: options.databaseUrl,
     max: 2,
     connectionTimeoutMillis: 10_000,
     application_name: 'dropvault-seed',
@@ -45,7 +85,7 @@ async function main(): Promise<void> {
 
   try {
     await runMigrations(pool, migrationsDir, logger);
-    const summary = await seedDatabase(pool, new SystemClock(), { reset, logger });
+    const summary = await seedDatabase(pool, new SystemClock(), { reset: options.reset, logger });
     console.log(
       `Seed complete: seeded=${summary.seeded} games=${summary.games} offers=${summary.offers} units=${summary.units} users=${summary.users} orders=${summary.orders}`,
     );
@@ -54,7 +94,12 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+const isEntrypoint =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}

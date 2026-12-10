@@ -1,0 +1,53 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { describe, it } from 'node:test';
+import type { PaymentsMockConfig } from '../src/config.js';
+import { buildServer } from '../src/http/server.js';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const config: PaymentsMockConfig = {
+  APP_ENV: 'local',
+  PORT: 4000,
+  PUBLIC_URL: 'http://localhost:4000',
+  API_INTERNAL_URL: 'http://localhost:3000',
+  WEBHOOK_SECRET: 'a'.repeat(32),
+  PROVIDER_API_KEY: 'b'.repeat(32),
+  LOG_LEVEL: 'silent',
+};
+
+describe('payments-mock HTTP server', () => {
+  it('returns 200 ok on /health and echoes valid UUID x-request-id', async () => {
+    const app = buildServer(config);
+    try {
+      const reqId = randomUUID();
+      const res = await app.inject({
+        method: 'GET',
+        url: '/health',
+        headers: { 'x-request-id': reqId },
+      });
+      assert.equal(res.statusCode, 200);
+      assert.deepEqual(res.json(), { status: 'ok' });
+      assert.equal(res.headers['x-request-id'], reqId);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('replaces non-UUID x-request-id with a generated UUID', async () => {
+    const app = buildServer(config);
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/health',
+        headers: { 'x-request-id': 'invalid-header-value' },
+      });
+      assert.equal(res.statusCode, 200);
+      const headerId = String(res.headers['x-request-id']);
+      assert.match(headerId, UUID_RE);
+      assert.notEqual(headerId, 'invalid-header-value');
+    } finally {
+      await app.close();
+    }
+  });
+});
