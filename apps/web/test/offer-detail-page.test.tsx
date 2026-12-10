@@ -247,4 +247,102 @@ describe('OfferDetailPage', () => {
     expect(reserveCalls[1]!.body).toEqual({ quantity: 1, recipientUsername: 'player2' });
     qc.clear();
   });
+
+  it('supports pooled stock reservation, enforces self remainingLimit=0 while allowing gift, and handles sold_out/guest states', async () => {
+    const user = userEvent.setup();
+    const reserveBodies: unknown[] = [];
+
+    // 1. Pooled live offer with remainingLimit=0 for self -> Limit reached alert, Reserve disabled until gift enabled
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+      if (url === `/api/offers/${OFFER_ID}`) {
+        return makeJsonResponse(
+          200,
+          makeOfferDetail({
+            offer: { stockType: 'pooled', totalStock: 50, availableCount: 20, perPlayerLimit: 2 },
+            units: [],
+            myUsage: { held: 0, purchased: 2, remainingLimit: 0 },
+          }),
+        );
+      }
+      if (url === `/api/offers/${OFFER_ID}/reserve`) {
+        reserveBodies.push(JSON.parse(String(init?.body)));
+        return makeJsonResponse(201, {
+          orderId: ORDER_ID,
+          offerId: OFFER_ID,
+          buyerId: AUTH_USER.id,
+          recipientId: '33333333-3333-4333-8333-333333333333',
+          isGift: true,
+          quantity: 1,
+          serials: null,
+          amountCents: 2500,
+          status: 'reserved',
+          createdAt: '2026-12-11T01:00:00.000Z',
+          expiresAt: '2026-12-11T01:07:00.000Z',
+          serverTime: '2026-12-11T01:00:00.000Z',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const { unmount } = renderOfferPage();
+
+    expect(await screen.findByText('Limit reached')).toBeInTheDocument();
+    const reserveBtn = screen.getByRole('button', { name: 'Reserve 1 unit' });
+    expect(reserveBtn).toBeDisabled();
+
+    // Enable gift -> limit is per-recipient, so Reserve becomes enabled once recipient is filled
+    await user.click(screen.getByLabelText(/Buy as a gift for another player/i));
+    expect(reserveBtn).toBeDisabled();
+    await user.type(screen.getByLabelText('Recipient username'), 'player3');
+    expect(reserveBtn).toBeEnabled();
+
+    await user.click(reserveBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('order-dest')).toHaveTextContent(`order:${ORDER_ID}`);
+    });
+    expect(reserveBodies).toEqual([{ quantity: 1, recipientUsername: 'player3' }]);
+    unmount();
+
+    // 2. Unauthenticated viewer on live offer sees Sign in to reserve CTA
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        return makeJsonResponse(401, {
+          code: 'UNAUTHORIZED',
+          message: 'Auth required',
+          requestId: 'req-401',
+        });
+      }
+      if (url === `/api/offers/${OFFER_ID}`) {
+        return makeJsonResponse(200, makeOfferDetail());
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const guestRender = renderOfferPage();
+    const signInLink = await screen.findByRole('link', { name: 'Sign in to reserve' });
+    expect(signInLink).toHaveAttribute(
+      'href',
+      `/login?next=${encodeURIComponent(`/offers/${OFFER_ID}`)}`,
+    );
+    guestRender.unmount();
+
+    // 3. Sold out offer renders sold-out alert
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+      if (url === `/api/offers/${OFFER_ID}`) {
+        return makeJsonResponse(
+          200,
+          makeOfferDetail({ offer: { dropState: 'sold_out', availableCount: 0 } }),
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOfferPage();
+    expect(await screen.findByText('Currently sold out')).toBeInTheDocument();
+  });
 });

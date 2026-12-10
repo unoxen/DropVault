@@ -317,4 +317,61 @@ describe('OrderDetailPage & MyPurchasesPage', () => {
       within(modal).getByRole('img', { name: 'Receipt QR code for rcpt_recip_456' }),
     ).toBeInTheDocument();
   });
+
+  it('renders payment_failed and 404 Order not found with requestId, and redirects unauthenticated /orders to login', async () => {
+    // 1. payment_failed
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+      if (url === `/api/orders/${ORDER_ID}`) {
+        return makeJsonResponse(200, {
+          order: makeOrder({ status: 'payment_failed', paymentStatus: 'failed' }),
+          serverTime: '2026-12-11T01:00:00.000Z',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const failedView = renderOrdersApp(`/orders/${ORDER_ID}`);
+    expect(
+      await screen.findByText('Payment failed — units returned to stock.'),
+    ).toBeInTheDocument();
+    failedView.unmount();
+
+    // 2. 404 Order not found
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+      if (url === `/api/orders/${ORDER_ID}`) {
+        return makeJsonResponse(404, {
+          code: 'NOT_FOUND',
+          message: 'Order not found',
+          requestId: 'req-order-404',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const notFoundView = renderOrdersApp(`/orders/${ORDER_ID}`);
+    expect(await screen.findByText('Unable to load order')).toBeInTheDocument();
+    expect(screen.getByText('Order not found')).toBeInTheDocument();
+    expect(screen.getByText('Request ID: req-order-404')).toBeInTheDocument();
+    notFoundView.unmount();
+
+    // 3. Unauthenticated /orders redirects to login
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        return makeJsonResponse(401, {
+          code: 'UNAUTHORIZED',
+          message: 'Auth required',
+          requestId: 'req-401',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOrdersApp('/orders');
+    expect(await screen.findByText('Login route')).toBeInTheDocument();
+  });
 });
