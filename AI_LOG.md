@@ -71,6 +71,25 @@ continue
 ### Prompt 6
 Create a detailed prompt for the step 2
 
+### Prompt 7
+Build a prompt for the step 2.
+
+### Prompt 8
+Create a detailed prompt for the step 2
+
+### Prompt 9
+Create a detailed prompt for the step 3
+
+### Prompt 10
+`/compact` summaraize the chat. Leave only sammary, the task attached document, and the plan
+
+### Prompt 11
+3 steps from the plan are impelemented
+`/adversarial-review` Review the current implementation
+
+### Prompt 12
+Create a prompt to adress the listed issues
+
 ## Conversation: DropVault Step 1 Bootstrap
 
 ### Prompt 1
@@ -781,11 +800,11 @@ Address proposed fixes and add missing test cases
 
 After each fix and a new test case run `/test-audit` to make sure no new issue comes up.
 
+## Conversation: DropVault Step 3 Api Core
 
-## Step 3 — API Core
-
-`````markdown
-/goal 
+### Prompt 1
+````
+[/goal](slashCommand;goal) 
 # Prompt — DropVault Step 3: API Core (Clock, Auth & Sessions, Catalog, Admin Drop Creation)
 
 > Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the planning conversation.
@@ -1189,12 +1208,35 @@ Reserve endpoint (`POST /api/offers/:id/reserve`), checkout, release, sweeper / 
 2. **Commands run**, each with pass/fail and relevant output.
 3. **Deviations** from this prompt, each with the reason.
 4. **Open issues / risks** for step 4.
-`````
+````
 
-## Pre-Step-4 Hardening (Adversarial Review Fixes)
+### Prompt 2
+Validate the implementation `/test-audit`
 
-`````markdown
-/goal 
+### Prompt 3
+Address proposed fixes and add missing test cases
+
+### Prompt 4
+`/test-audit`
+Return only a severity table (`Blocker`, `Risk`, `Minor`) and missing test cases if you find them
+
+### Prompt 5
+Address proposed fixes and add missing test cases
+
+### Prompt 6
+`/test-audit`
+Return only a severity table (`Blocker`, `Risk`, `Minor`) and missing test cases if you find them
+
+### Prompt 7
+`/goal` Address proposed fixes and add missing test cases
+
+After each fix and a new test case run test-audit to make sure no new issue comes up.
+
+## DropVault Pre-Step 4 Hardening Prompt
+
+### Prompt 1
+````
+[/goal](slashCommand;goal) 
 # DropVault — Pre-Step-4 Hardening Prompt (Adversarial Review Fixes)
 
 Read `AGENTS.md` first and inspect the current working tree (`git status`, `git diff`) before editing any files.
@@ -1310,5 +1352,11 @@ Address all findings from the Step 1–3 adversarial review below before moving 
    - Exact command outputs for `pnpm typecheck`, `REQUIRE_DB=true pnpm test`, and `pnpm format:check`.
    - Any deviations or remaining risks before Step 4.
 
-After you finish, validate the plan with /test-audit and address any proposed fixes and missing test cases.
-`````
+After you finish, validate the plan with [test-audit](slashCommand;test-audit) and address any proposed fixes and missing test cases.
+````
+
+### Prompt 2
+`/goal`
+Address proposed fixes and add missing test cases
+
+After each fix and a new test case run `/test-audit`  to make sure no new issue comes up.
