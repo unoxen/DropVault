@@ -62,9 +62,16 @@ Grill me on the written plan and architecture and next possible critial failures
   - (Recommended) Drop the nginx web container: the API serves the built SPA (`fastify-static`, immutable cache headers on hashed assets, no-cache on `index.html`). Same origin, no CORS, no nginx `worker_connections` limit to hit.
   - (Recommended) Drop `pg_stat_statements` (needs `shared_preload_libraries`). Keep `log_lock_waits` and `log_min_duration_statement`, which are flags only.
 
-## 4. 2026-12-10 — DropVault Step 1: Bootstrap, Docker, AGENTS.md
+### Prompt 4
+Create a detailed prompt to implement bootstrap part, Docker stuff and the `AGENTS.md` file according to requirements in the task and technical details in the plan.
 
-```markdown
+### Prompt 5
+continue
+
+## Conversation: DropVault Step 1 Bootstrap
+
+### Prompt 1
+````
 # Prompt — DropVault Step 1: Bootstrap, Docker, AGENTS.md
 
 > Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the planning conversation.
@@ -367,4 +374,4 @@ DB schema and seed, Clock control and `/__test/*` routes, auth/sessions, invento
 2. **Commands run**, each with pass/fail and the relevant output lines; include the measured cold build time.
 3. **Deviations** from this prompt, each with the reason.
 4. **Open issues / risks** for step 2.
-```
+````
