@@ -123,4 +123,34 @@ describe('DateTimeRangeFilter', () => {
     expect(onChangeSpy).toHaveBeenLastCalledWith({});
     expect(screen.getByRole('button', { name: /Any opening time/i })).toBeInTheDocument();
   });
+
+  it('supports fine -1m/+1m steppers, quick presets, and Escape without emitting', async () => {
+    const user = userEvent.setup();
+    const onChangeSpy = vi.fn();
+
+    renderFilter({}, onChangeSpy);
+
+    await user.click(screen.getByRole('button', { name: /Any opening time/i }));
+    const dialog = screen.getByRole('dialog', { name: 'Opening time range' });
+
+    // Apply Next 1h preset then adjust From minute via +1m / -1m steppers
+    await user.click(within(dialog).getByRole('button', { name: 'Next 1h' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Increase minute' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Decrease minute' }));
+
+    // Press Escape to dismiss without calling onChange
+    await user.keyboard('{Escape}');
+    expect(onChangeSpy).not.toHaveBeenCalled();
+
+    // Re-open, click Next 1h, and Apply -> emits a ~1h range
+    await user.click(screen.getByRole('button', { name: /Any opening time/i }));
+    const dialog2 = screen.getByRole('dialog', { name: 'Opening time range' });
+    await user.click(within(dialog2).getByRole('button', { name: 'Next 1h' }));
+    await user.click(within(dialog2).getByRole('button', { name: 'Apply' }));
+
+    expect(onChangeSpy).toHaveBeenCalledTimes(1);
+    const emitted = onChangeSpy.mock.calls[0]![0] as DateTimeRangeValue;
+    const diffMs = Date.parse(emitted.to!) - Date.parse(emitted.from!);
+    expect(diffMs).toBe(60 * 60_000);
+  });
 });

@@ -1,0 +1,250 @@
+import { QueryClient } from '@tanstack/react-query';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AppProviders } from '../src/App.js';
+import { OfferDetailPage } from '../src/pages/OfferDetailPage.js';
+
+const OFFER_ID = 'aaaa1111-1111-4111-8111-111111111111';
+const ORDER_ID = '99999999-9999-4999-8999-999999999999';
+
+const AUTH_USER = {
+  id: '11111111-1111-4111-8111-111111111111',
+  username: 'player1',
+  displayName: 'Aria Vance',
+  role: 'player' as const,
+};
+
+function makeOfferDetail(overrides: Record<string, unknown> = {}) {
+  return {
+    offer: {
+      id: OFFER_ID,
+      gameId: '22222222-2222-4222-8222-222222222222',
+      gameSlug: 'aether-rift',
+      gameName: 'Aether Rift',
+      title: 'Obsidian Founder Crate',
+      description: 'Numbered collector drop',
+      category: 'bundle',
+      priceCents: 2500,
+      stockType: 'numbered',
+      totalStock: 4,
+      availableCount: 3,
+      reservedCount: 0,
+      soldCount: 1,
+      perPlayerLimit: 2,
+      opensAt: '2026-12-10T00:00:00.000Z',
+      endsAt: '2026-12-15T00:00:00.000Z',
+      dropState: 'live',
+      ...(overrides.offer as Record<string, unknown> | undefined),
+    },
+    units: overrides.units ?? [
+      { serial: 1, state: 'sold' },
+      { serial: 2, state: 'available' },
+      { serial: 3, state: 'available' },
+      { serial: 4, state: 'available' },
+    ],
+    myUsage: overrides.myUsage ?? { held: 0, purchased: 0, remainingLimit: 2 },
+    serverTime: '2026-12-11T01:00:00.000Z',
+  };
+}
+
+function makeJsonResponse(status: number, body: unknown, requestId = 'req-offer-1'): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', 'x-request-id': requestId },
+  });
+}
+
+function OrderRouteEcho() {
+  const { id } = useParams();
+  return <div data-testid="order-dest">{`order:${id}`}</div>;
+}
+
+function renderOfferPage(qc?: QueryClient) {
+  const client =
+    qc ??
+    new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+  return {
+    qc: client,
+    ...render(
+      <AppProviders queryClient={client}>
+        <MemoryRouter initialEntries={[`/offers/${OFFER_ID}`]}>
+          <Routes>
+            <Route path="/offers/:id" element={<OfferDetailPage />} />
+            <Route path="/orders/:id" element={<OrderRouteEcho />} />
+            <Route path="/login" element={<div>Login page</div>} />
+          </Routes>
+        </MemoryRouter>
+      </AppProviders>,
+    ),
+  };
+}
+
+describe('OfferDetailPage', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('blocks reserving before drop opens and shows upcoming countdown', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+      if (url === `/api/offers/${OFFER_ID}`) {
+        return makeJsonResponse(
+          200,
+          makeOfferDetail({
+            offer: {
+              dropState: 'upcoming',
+              opensAt: '2026-12-11T01:05:00.000Z',
+            },
+          }),
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOfferPage();
+
+    expect(await screen.findByText('Obsidian Founder Crate')).toBeInTheDocument();
+    expect(screen.getByText('Drops cannot be reserved before they open.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reserve unavailable before open' })).toBeDisabled();
+    expect(screen.getByText('05:00')).toBeInTheDocument();
+  });
+
+  it('reuses Idempotency-Key when retrying same failed request, rotates on selection change, and navigates on success', async () => {
+    const user = userEvent.setup();
+    const reserveCalls: Array<{ key: string; body: unknown }> = [];
+    let failNextReserve = true;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+      if (url === `/api/offers/${OFFER_ID}`) {
+        return makeJsonResponse(200, makeOfferDetail());
+      }
+      if (url === `/api/offers/${OFFER_ID}/reserve`) {
+        const headers = init?.headers as Record<string, string>;
+        const body = JSON.parse(String(init?.body));
+        reserveCalls.push({ key: headers['Idempotency-Key']!, body });
+
+        if (failNextReserve) {
+          failNextReserve = false;
+          return makeJsonResponse(
+            503,
+            {
+              code: 'SERVER_BUSY',
+              message: 'Server is busy, please retry',
+              requestId: 'req-503-busy',
+            },
+            'req-503-busy',
+          );
+        }
+
+        return makeJsonResponse(201, {
+          orderId: ORDER_ID,
+          offerId: OFFER_ID,
+          buyerId: AUTH_USER.id,
+          recipientId: AUTH_USER.id,
+          isGift: false,
+          quantity: 1,
+          serials: body.serials ?? null,
+          amountCents: 2500,
+          status: 'reserved',
+          createdAt: '2026-12-11T01:00:00.000Z',
+          expiresAt: '2026-12-11T01:07:00.000Z',
+          serverTime: '2026-12-11T01:00:00.000Z',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOfferPage();
+
+    // Select serial #2
+    await user.click(await screen.findByRole('gridcell', { name: 'Serial #2, available' }));
+    const reserveBtn = screen.getByRole('button', { name: 'Reserve 1 unit' });
+
+    // First attempt fails with 503 SERVER_BUSY
+    await user.click(reserveBtn);
+    expect(await screen.findByText('Request ID: req-503-busy')).toBeInTheDocument();
+
+    // Retry exact same selection -> MUST reuse exact same Idempotency-Key
+    await user.click(reserveBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('order-dest')).toHaveTextContent(`order:${ORDER_ID}`);
+    });
+
+    expect(reserveCalls).toHaveLength(2);
+    expect(reserveCalls[0]!.key).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(reserveCalls[0]!.key).toBe(reserveCalls[1]!.key);
+    expect(reserveCalls[0]!.body).toEqual({ serials: [2] });
+  });
+
+  it('rotates Idempotency-Key when switching to gift/any-available and prunes serials taken during poll', async () => {
+    const user = userEvent.setup();
+    const reserveCalls: Array<{ key: string; body: unknown }> = [];
+    let offerFetchCount = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+      if (url === `/api/offers/${OFFER_ID}`) {
+        offerFetchCount += 1;
+        // On first fetch #2 is available; on second fetch #2 was claimed by someone else
+        const units =
+          offerFetchCount === 1
+            ? [
+                { serial: 1, state: 'sold' },
+                { serial: 2, state: 'available' },
+                { serial: 3, state: 'available' },
+                { serial: 4, state: 'available' },
+              ]
+            : [
+                { serial: 1, state: 'sold' },
+                { serial: 2, state: 'reserved_by_others' },
+                { serial: 3, state: 'available' },
+                { serial: 4, state: 'available' },
+              ];
+        return makeJsonResponse(200, makeOfferDetail({ units }));
+      }
+      if (url === `/api/offers/${OFFER_ID}/reserve`) {
+        const headers = init?.headers as Record<string, string>;
+        const body = JSON.parse(String(init?.body));
+        reserveCalls.push({ key: headers['Idempotency-Key']!, body });
+        return makeJsonResponse(
+          409,
+          { code: 'SERIAL_TAKEN', message: 'Taken', requestId: 'req-409' },
+          'req-409',
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const { qc } = renderOfferPage();
+
+    // Select #2 and reserve -> 409 triggers immediate invalidation -> 2nd fetch marks #2 reserved_by_others -> pruned!
+    await user.click(await screen.findByRole('gridcell', { name: 'Serial #2, available' }));
+    await user.click(screen.getByRole('button', { name: 'Reserve 1 unit' }));
+
+    expect(
+      await screen.findByText(/selected serials were just claimed and removed/i),
+    ).toBeInTheDocument();
+
+    // Switch to "Any available" + Gift for player2
+    await user.click(screen.getByText('Any available'));
+    await user.click(screen.getByLabelText(/Buy as a gift for another player/i));
+    await user.type(screen.getByLabelText('Recipient username'), 'player2');
+    await user.click(screen.getByRole('button', { name: 'Reserve 1 unit' }));
+
+    await waitFor(() => {
+      expect(reserveCalls).toHaveLength(2);
+    });
+    expect(reserveCalls[1]!.key).not.toBe(reserveCalls[0]!.key);
+    expect(reserveCalls[1]!.body).toEqual({ quantity: 1, recipientUsername: 'player2' });
+    qc.clear();
+  });
+});

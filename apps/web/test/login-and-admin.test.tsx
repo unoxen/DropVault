@@ -1,0 +1,225 @@
+import { QueryClient } from '@tanstack/react-query';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AppProviders } from '../src/App.js';
+import { AdminPlaceholderPage } from '../src/pages/AdminPlaceholderPage.js';
+import { isSafeNextPath, LoginPage } from '../src/pages/LoginPage.js';
+
+function makeJsonResponse(status: number, body: unknown, requestId = 'req-auth-1'): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', 'x-request-id': requestId },
+  });
+}
+
+function PathProbe({ label }: { label: string }) {
+  const loc = useLocation();
+  return <div data-testid={label}>{`${loc.pathname}${loc.search}`}</div>;
+}
+
+describe('isSafeNextPath', () => {
+  it('allows relative paths and rejects open-redirect / protocol-relative / control-char payloads', () => {
+    expect(isSafeNextPath('/orders')).toBe('/orders');
+    expect(isSafeNextPath('/gift/tok123?foo=1')).toBe('/gift/tok123?foo=1');
+    expect(isSafeNextPath(null)).toBe('/');
+    expect(isSafeNextPath('')).toBe('/');
+    expect(isSafeNextPath('https://evil.com')).toBe('/');
+    expect(isSafeNextPath('//evil.com')).toBe('/');
+    expect(isSafeNextPath('/\\evil.com')).toBe('/');
+    expect(isSafeNextPath('/orders\nSet-Cookie: x=1')).toBe('/');
+  });
+});
+
+describe('LoginPage', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('fills demo credentials, surfaces 401 error with requestId, and redirects safely on login', async () => {
+    const user = userEvent.setup();
+    let failLogin = true;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        return makeJsonResponse(401, {
+          code: 'UNAUTHORIZED',
+          message: 'Authentication required',
+          requestId: 'req-me-401',
+        });
+      }
+      if (url === '/api/auth/login') {
+        if (failLogin) {
+          failLogin = false;
+          return makeJsonResponse(
+            401,
+            {
+              code: 'INVALID_CREDENTIALS',
+              message: 'Invalid username or password',
+              requestId: 'req-login-401',
+            },
+            'req-login-401',
+          );
+        }
+        return makeJsonResponse(200, {
+          user: {
+            id: '11111111-1111-4111-8111-111111111111',
+            username: 'player1',
+            displayName: 'Aria Vance',
+            role: 'player',
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <AppProviders queryClient={qc}>
+        <MemoryRouter initialEntries={['/login?next=%2Forders']}>
+          <Routes>
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/orders" element={<PathProbe label="dest" />} />
+          </Routes>
+        </MemoryRouter>
+      </AppProviders>,
+    );
+
+    const demoBtn = await screen.findByRole('button', { name: 'Player 1 (Aria)' });
+    await user.click(demoBtn);
+
+    expect(screen.getByLabelText(/Username/i)).toHaveValue('player1');
+    expect(screen.getByLabelText(/Password/i)).toHaveValue('player1234');
+
+    const submitBtn = screen.getByRole('button', { name: 'Sign in' });
+    await user.click(submitBtn);
+
+    expect(await screen.findByText('Invalid username or password')).toBeInTheDocument();
+    expect(screen.getByText('Request ID: req-login-401')).toBeInTheDocument();
+
+    await user.click(submitBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('dest')).toHaveTextContent('/orders');
+    });
+  });
+
+  it('ignores unsafe external ?next= on redirect after login', async () => {
+    const user = userEvent.setup();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        return makeJsonResponse(401, {
+          code: 'UNAUTHORIZED',
+          message: 'Authentication required',
+          requestId: 'req-me-401',
+        });
+      }
+      if (url === '/api/auth/login') {
+        return makeJsonResponse(200, {
+          user: {
+            id: '11111111-1111-4111-8111-111111111111',
+            username: 'player1',
+            displayName: 'Aria Vance',
+            role: 'player',
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <AppProviders queryClient={qc}>
+        <MemoryRouter initialEntries={['/login?next=%2F%2Fevil.com']}>
+          <Routes>
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/" element={<PathProbe label="home-dest" />} />
+          </Routes>
+        </MemoryRouter>
+      </AppProviders>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Player 1 (Aria)' }));
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('home-dest')).toHaveTextContent('/');
+    });
+  });
+});
+
+describe('AdminPlaceholderPage', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function renderAdmin(meResponse: Response) {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(meResponse);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    return render(
+      <AppProviders queryClient={qc}>
+        <MemoryRouter initialEntries={['/admin']}>
+          <Routes>
+            <Route path="/admin/*" element={<AdminPlaceholderPage />} />
+            <Route path="/login" element={<PathProbe label="login-redirect" />} />
+          </Routes>
+        </MemoryRouter>
+      </AppProviders>,
+    );
+  }
+
+  it('redirects unauthenticated users to /login?next=%2Fadmin', async () => {
+    renderAdmin(
+      makeJsonResponse(401, {
+        code: 'UNAUTHORIZED',
+        message: 'Authentication required',
+        requestId: 'req-401',
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('login-redirect')).toHaveTextContent('/login?next=%2Fadmin');
+    });
+  });
+
+  it('blocks non-admin players with 403 message', async () => {
+    renderAdmin(
+      makeJsonResponse(200, {
+        user: {
+          id: '11111111-1111-4111-8111-111111111111',
+          username: 'player1',
+          displayName: 'Aria Vance',
+          role: 'player',
+        },
+      }),
+    );
+
+    expect(await screen.findByText('403 — Admin access required')).toBeInTheDocument();
+  });
+
+  it('allows admin users to view the Back Office placeholder', async () => {
+    renderAdmin(
+      makeJsonResponse(200, {
+        user: {
+          id: '00000000-0000-4000-8000-000000000001',
+          username: 'admin',
+          displayName: 'Vault Operator',
+          role: 'admin',
+        },
+      }),
+    );
+
+    expect(await screen.findByText('Back Office')).toBeInTheDocument();
+    expect(screen.getByText(/Back office UI is implemented in Step 8/i)).toBeInTheDocument();
+  });
+});
