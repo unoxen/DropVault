@@ -2296,3 +2296,10 @@ Mock payment provider routes (`apps/payments-mock` pay page, `/simulate`, `/refu
 
 Afret implementation use /test-audit 
 ````
+
+
+### Prompt 2
+`/goal` 
+Address proposed fixes and add missing test cases
+
+After each fix and a new test case run `/test-audit`  to make sure no new issue comes up.
