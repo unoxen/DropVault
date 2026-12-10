@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { Writable } from 'node:stream';
 import { describe, it } from 'node:test';
 import type { PaymentsMockConfig } from '../src/config.js';
 import { buildServer } from '../src/http/server.js';
@@ -49,5 +50,46 @@ describe('payments-mock HTTP server', () => {
     } finally {
       await app.close();
     }
+  });
+
+  it('redacts sensitive headers and password fields in pino logs', async () => {
+    const chunks: string[] = [];
+    const loggerStream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(String(chunk));
+        cb();
+      },
+    });
+
+    const app = buildServer({ ...config, LOG_LEVEL: 'info' }, { loggerStream });
+    app.get('/log-probe', async (req) => {
+      req.log.info(
+        { req: { headers: req.headers }, payload: { password: 'mock-secret-password-999' } },
+        'mock probe',
+      );
+      return { ok: true };
+    });
+
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/log-probe',
+        headers: {
+          authorization: 'Bearer mock-auth-123',
+          cookie: 'mock_session=mock-cookie-456',
+          'x-test-token': 'mock-test-token-789',
+        },
+      });
+      assert.equal(res.statusCode, 200);
+    } finally {
+      await app.close();
+    }
+
+    const output = chunks.join('');
+    assert.ok(output.includes('[Redacted]'));
+    assert.ok(!output.includes('mock-auth-123'));
+    assert.ok(!output.includes('mock-cookie-456'));
+    assert.ok(!output.includes('mock-test-token-789'));
+    assert.ok(!output.includes('mock-secret-password-999'));
   });
 });

@@ -15,13 +15,17 @@ if (!databaseUrl) {
 }
 
 async function expectPgErrorCode(promise: Promise<unknown>, expectedCode: string): Promise<void> {
+  let caught: unknown;
   try {
     await promise;
-    expect.fail(`Expected PG error ${expectedCode}, but query succeeded`);
   } catch (err) {
-    const code = (err as { code?: string }).code;
-    expect(code).toBe(expectedCode);
+    caught = err;
   }
+  if (caught === undefined) {
+    expect.fail(`Expected PG error ${expectedCode}, but query succeeded`);
+  }
+  const code = (caught as { code?: string }).code;
+  expect(code).toBe(expectedCode);
 }
 
 describe.skipIf(!databaseUrl)('schema constraints integration', () => {

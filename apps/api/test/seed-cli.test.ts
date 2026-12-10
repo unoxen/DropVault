@@ -47,24 +47,26 @@ describe('seed CLI option validation and production guard', () => {
   it('rejects missing or malformed DATABASE_URL without leaking values', () => {
     expect(() => parseSeedCliOptions({}, ['node', 'seed.js'])).toThrow(SeedCliError);
 
+    let caught: unknown;
     try {
       parseSeedCliOptions({ DATABASE_URL: 'not-a-valid-url-secret' }, ['node', 'seed.js']);
-      expect.fail('Expected SeedCliError');
     } catch (err) {
-      expect(err).toBeInstanceOf(SeedCliError);
-      const cliErr = err as SeedCliError;
-      expect(cliErr.lines.some((l) => l.includes('DATABASE_URL'))).toBe(true);
-      expect(cliErr.message).not.toContain('not-a-valid-url-secret');
+      caught = err;
     }
+    expect(caught).toBeInstanceOf(SeedCliError);
+    const cliErr = caught as SeedCliError;
+    expect(cliErr.lines.some((l) => l.includes('DATABASE_URL'))).toBe(true);
+    expect(cliErr.message).not.toContain('not-a-valid-url-secret');
   });
 
   it('rejects invalid APP_ENV values', () => {
+    let caught: unknown;
     try {
       parseSeedCliOptions({ ...validEnv, APP_ENV: 'staging' }, ['node', 'seed.js']);
-      expect.fail('Expected SeedCliError');
     } catch (err) {
-      expect(err).toBeInstanceOf(SeedCliError);
-      expect((err as SeedCliError).lines.some((l) => l.includes('APP_ENV'))).toBe(true);
+      caught = err;
     }
+    expect(caught).toBeInstanceOf(SeedCliError);
+    expect((caught as SeedCliError).lines.some((l) => l.includes('APP_ENV'))).toBe(true);
   });
 });

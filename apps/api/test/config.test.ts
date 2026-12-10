@@ -38,21 +38,22 @@ describe('parseConfig', () => {
     const leakedSecret = 'super-secret-value-31-chars-len';
     expect(leakedSecret).toHaveLength(31);
 
+    let caught: unknown;
     try {
       parseConfig({
         ...validEnv,
         WEBHOOK_SECRET: leakedSecret,
         PROVIDER_API_KEY: 'another-short-key',
       });
-      expect.fail('Expected ConfigError');
     } catch (err) {
-      expect(err).toBeInstanceOf(ConfigError);
-      const cfgErr = err as ConfigError;
-      expect(cfgErr.issues.some((i) => i.key === 'WEBHOOK_SECRET')).toBe(true);
-      expect(cfgErr.issues.some((i) => i.key === 'PROVIDER_API_KEY')).toBe(true);
-      expect(cfgErr.message).not.toContain(leakedSecret);
-      expect(cfgErr.message).not.toContain('another-short-key');
+      caught = err;
     }
+    expect(caught).toBeInstanceOf(ConfigError);
+    const cfgErr = caught as ConfigError;
+    expect(cfgErr.issues.some((i) => i.key === 'WEBHOOK_SECRET')).toBe(true);
+    expect(cfgErr.issues.some((i) => i.key === 'PROVIDER_API_KEY')).toBe(true);
+    expect(cfgErr.message).not.toContain(leakedSecret);
+    expect(cfgErr.message).not.toContain('another-short-key');
   });
 
   it('refuses TEST_CONTROLS=true when APP_ENV=production', () => {

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Writable } from 'node:stream';
 import { ErrorBody, HealthResponse } from '@dropvault/shared';
 import pg from 'pg';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -194,6 +195,69 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
     expect(apiNotFound.headers['cache-control']).toBe('no-store');
     expect(ErrorBody.parse(apiNotFound.json()).code).toBe('NOT_FOUND');
 
+    // Non-HTML Accept on unknown non-/api route must return 404 JSON, not index.html
+    const jsonAcceptNotFound = await app.inject({
+      method: 'GET',
+      url: '/drops/aether-rift',
+      headers: { accept: 'application/json' },
+    });
+    expect(jsonAcceptNotFound.statusCode).toBe(404);
+    expect(ErrorBody.parse(jsonAcceptNotFound.json()).code).toBe('NOT_FOUND');
+
+    // Non-GET method on unknown non-/api route with HTML Accept must return 404 JSON, not index.html
+    const postNotFound = await app.inject({
+      method: 'POST',
+      url: '/drops/aether-rift',
+      headers: { accept: 'text/html' },
+    });
+    expect(postNotFound.statusCode).toBe(404);
+    expect(ErrorBody.parse(postNotFound.json()).code).toBe('NOT_FOUND');
+
     await app.close();
+  });
+
+  it('redacts sensitive headers and password fields in pino logs', async () => {
+    const chunks: string[] = [];
+    const loggerStream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(String(chunk));
+        cb();
+      },
+    });
+
+    const app = buildServer({
+      config: makeConfig({ LOG_LEVEL: 'info' }),
+      pool: failingPool,
+      clock: new FixedClock(new Date('2026-07-01T10:20:30.000Z')),
+      version: '0.1.0',
+      loggerStream,
+    });
+
+    app.get('/api/log-probe', async (req) => {
+      req.log.info(
+        { req: { headers: req.headers }, payload: { password: 'raw-secret-password-999' } },
+        'probe log',
+      );
+      return { ok: true };
+    });
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/log-probe',
+      headers: {
+        authorization: 'Bearer raw-auth-token-123',
+        cookie: 'dv_session=raw-cookie-token-456',
+        'x-test-token': 'raw-test-token-789',
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    await app.close();
+
+    const output = chunks.join('');
+    expect(output).toContain('[Redacted]');
+    expect(output).not.toContain('raw-auth-token-123');
+    expect(output).not.toContain('raw-cookie-token-456');
+    expect(output).not.toContain('raw-test-token-789');
+    expect(output).not.toContain('raw-secret-password-999');
   });
 });

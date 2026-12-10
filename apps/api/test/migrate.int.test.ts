@@ -17,9 +17,12 @@ if (!databaseUrl) {
 }
 
 describe.skipIf(!databaseUrl)('runMigrations integration', () => {
-  const tempDbName = `dropvault_migrate_${randomUUID().replace(/-/g, '')}`;
+  const suffix = randomUUID().replace(/-/g, '');
+  const tempDbName = `dropvault_migrate_${suffix}`;
+  const concurrentDbName = `dropvault_migrate_conc_${suffix}`;
   let adminPool: pg.Pool;
   let testPool: pg.Pool;
+  let concurrentPool: pg.Pool;
   const dirsToClean: string[] = [];
 
   async function createFixturesDir(): Promise<string> {
@@ -31,16 +34,25 @@ describe.skipIf(!databaseUrl)('runMigrations integration', () => {
   beforeAll(async () => {
     adminPool = new pg.Pool({ connectionString: databaseUrl });
     await adminPool.query(`CREATE DATABASE "${tempDbName}"`);
+    await adminPool.query(`CREATE DATABASE "${concurrentDbName}"`);
 
     const targetUrl = new URL(databaseUrl!);
     targetUrl.pathname = `/${tempDbName}`;
-    testPool = new pg.Pool({ connectionString: targetUrl.toString(), max: 10 });
+    testPool = new pg.Pool({ connectionString: targetUrl.toString(), max: 5 });
+
+    const concUrl = new URL(databaseUrl!);
+    concUrl.pathname = `/${concurrentDbName}`;
+    concurrentPool = new pg.Pool({ connectionString: concUrl.toString(), max: 10 });
   });
 
   afterAll(async () => {
     await testPool?.end().catch(() => {});
+    await concurrentPool?.end().catch(() => {});
     if (adminPool) {
       await adminPool.query(`DROP DATABASE IF EXISTS "${tempDbName}" WITH (FORCE)`).catch(() => {});
+      await adminPool
+        .query(`DROP DATABASE IF EXISTS "${concurrentDbName}" WITH (FORCE)`)
+        .catch(() => {});
       await adminPool.end().catch(() => {});
     }
     await Promise.all(
@@ -73,16 +85,18 @@ describe.skipIf(!databaseUrl)('runMigrations integration', () => {
     expect(second).toEqual([]);
   });
 
-  it('handles 5 concurrent runs on a pending migration safely', async () => {
+  it('handles 5 concurrent first-boot runs on a fresh database safely', async () => {
     const dir = await createFixturesDir();
     await writeFile(
-      path.join(dir, '003_concurrent.sql'),
+      path.join(dir, '001_first_boot_concurrent.sql'),
       'CREATE TABLE test_concurrent (id int primary key);',
     );
 
-    const runs = await Promise.all(Array.from({ length: 5 }, () => runMigrations(testPool, dir)));
+    const runs = await Promise.all(
+      Array.from({ length: 5 }, () => runMigrations(concurrentPool, dir)),
+    );
     const totalApplied = runs.flat();
-    expect(totalApplied).toEqual(['003_concurrent.sql']);
+    expect(totalApplied).toEqual(['001_first_boot_concurrent.sql']);
   });
 
   it('rejects checksum changes on an already-applied migration', async () => {

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
+import type { Writable } from 'node:stream';
 import fastifyStatic from '@fastify/static';
 import { HealthResponse } from '@dropvault/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -16,10 +17,11 @@ export interface ServerDeps {
   pool: pg.Pool;
   clock: Clock;
   version: string;
+  loggerStream?: Writable;
 }
 
 export function buildServer(deps: ServerDeps): FastifyInstance {
-  const { config, pool, clock, version } = deps;
+  const { config, pool, clock, version, loggerStream } = deps;
 
   const app = Fastify({
     logger: {
@@ -30,9 +32,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         'req.headers["x-test-token"]',
         '*.password',
       ],
-      ...(process.stdout.isTTY
-        ? { transport: { target: 'pino-pretty', options: { colorize: true } } }
-        : {}),
+      ...(loggerStream
+        ? { stream: loggerStream }
+        : process.stdout.isTTY
+          ? { transport: { target: 'pino-pretty', options: { colorize: true } } }
+          : {}),
     },
     genReqId: (req) => {
       const raw = req.headers['x-request-id'];

@@ -15,15 +15,21 @@ describe('password hashing', () => {
 
     expect(hashA).toMatch(/^scrypt\$16384\$8\$1\$[0-9a-f]{32}\$[0-9a-f]{128}$/);
     expect(hashB).toMatch(/^scrypt\$16384\$8\$1\$[0-9a-f]{32}\$[0-9a-f]{128}$/);
+    expect(hashA.split('$')[4]).not.toBe(hashB.split('$')[4]);
     expect(hashA).not.toBe(hashB);
   });
 
-  it('verifies matching passwords (including Unicode) and rejects wrong passwords', async () => {
+  it('verifies matching passwords (including empty and Unicode) and rejects wrong passwords', async () => {
     const stored = await hashPassword('correct-horse-battery');
 
     await expect(verifyPassword('correct-horse-battery', stored)).resolves.toBe(true);
     await expect(verifyPassword('wrong-password', stored)).resolves.toBe(false);
     await expect(verifyPassword('', stored)).resolves.toBe(false);
+
+    // Empty-string password round-trip
+    const emptyHash = await hashPassword('');
+    await expect(verifyPassword('', emptyHash)).resolves.toBe(true);
+    await expect(verifyPassword('x', emptyHash)).resolves.toBe(false);
 
     // Uppercase hex in stored hash should verify cleanly
     const parts = stored.split('$');

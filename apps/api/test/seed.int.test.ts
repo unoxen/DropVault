@@ -100,20 +100,32 @@ describe.skipIf(!databaseUrl)('seedDatabase integration', () => {
     const offersCount = await pool.query<{ c: string }>('SELECT count(*)::text AS c FROM offers');
     expect(Number(offersCount.rows[0]!.c)).toBe(150);
 
-    const categoriesRes = await pool.query<{ category: string }>(
-      'SELECT DISTINCT category::text FROM offers',
+    // Every game has 50 offers covering all 4 categories
+    const perGameRes = await pool.query<{ slug: string; offer_count: number; cat_count: number }>(
+      `SELECT
+         g.slug,
+         count(o.id)::int AS offer_count,
+         count(DISTINCT o.category)::int AS cat_count
+       FROM games g
+       LEFT JOIN offers o ON o.game_id = g.id
+       GROUP BY g.slug
+       ORDER BY g.slug`,
     );
-    expect(categoriesRes.rows.map((r) => r.category).sort()).toEqual([
-      'battle_pass',
-      'bundle',
-      'currency_pack',
-      'skin',
+    expect(perGameRes.rows).toEqual([
+      { slug: 'aether-rift', offer_count: 50, cat_count: 4 },
+      { slug: 'iron-horizon', offer_count: 50, cat_count: 4 },
+      { slug: 'neon-drifters', offer_count: 50, cat_count: 4 },
     ]);
 
     const stockTypesRes = await pool.query<{ stock_type: string }>(
       'SELECT DISTINCT stock_type::text FROM offers',
     );
     expect(stockTypesRes.rows.map((r) => r.stock_type).sort()).toEqual(['numbered', 'pooled']);
+
+    const legendarySkinRes = await pool.query<{ c: string }>(
+      `SELECT count(*)::text AS c FROM offers WHERE stock_type = 'numbered' AND category = 'skin' AND total_stock = 300`,
+    );
+    expect(Number(legendarySkinRes.rows[0]!.c)).toBeGreaterThanOrEqual(1);
 
     // 3. Derived drop states at `now`
     const statesRes = await pool.query<{ state: string; c: string }>(
@@ -135,12 +147,41 @@ describe.skipIf(!databaseUrl)('seedDatabase integration', () => {
     expect(countsByState.sold_out).toBe(15);
     expect(countsByState.ended).toBe(20);
 
-    // Exact featured drops at +5 min and +15 min
-    const featuredRes = await pool.query<{ opens_at: Date }>(
-      `SELECT opens_at FROM offers WHERE opens_at > $1::timestamptz ORDER BY opens_at ASC LIMIT 2`,
+    // Exact featured drops at +5 min and +15 min with expected game/category/stock specs
+    const featuredRes = await pool.query<{
+      slug: string;
+      category: string;
+      stock_type: string;
+      total_stock: number;
+      price_cents: number;
+      per_player_limit: number;
+      opens_at: Date;
+    }>(
+      `SELECT g.slug, o.category::text, o.stock_type::text, o.total_stock, o.price_cents, o.per_player_limit, o.opens_at
+       FROM offers o
+       JOIN games g ON g.id = o.game_id
+       WHERE o.opens_at > $1::timestamptz
+       ORDER BY o.opens_at ASC
+       LIMIT 2`,
       [now.toISOString()],
     );
+    expect(featuredRes.rows[0]).toMatchObject({
+      slug: 'aether-rift',
+      category: 'skin',
+      stock_type: 'numbered',
+      total_stock: 100,
+      price_cents: 2499,
+      per_player_limit: 2,
+    });
     expect(featuredRes.rows[0]!.opens_at.getTime()).toBe(now.getTime() + 5 * 60_000);
+    expect(featuredRes.rows[1]).toMatchObject({
+      slug: 'iron-horizon',
+      category: 'currency_pack',
+      stock_type: 'pooled',
+      total_stock: 2500,
+      price_cents: 4999,
+      per_player_limit: 3,
+    });
     expect(featuredRes.rows[1]!.opens_at.getTime()).toBe(now.getTime() + 15 * 60_000);
 
     // 4. Offer-level cross-table invariant reconciliation (0 violations across all 150 offers)
@@ -225,21 +266,22 @@ describe.skipIf(!databaseUrl)('seedDatabase integration', () => {
     );
     expect(usageViolations.rows).toEqual([]);
 
-    // 6. Numbered orders.serials match exact sold/reserved units; pooled orders have serials IS NULL
+    // 6. Numbered orders.serials match exact sold units for the same offer; pooled orders have serials IS NULL
     const serialViolations = await pool.query<{ id: string }>(
       `WITH unit_serials AS (
          SELECT
+           offer_id,
            order_id,
            array_agg(serial ORDER BY serial) AS actual_serials,
            bool_and(status = 'sold') AS all_sold
          FROM units
          WHERE order_id IS NOT NULL
-         GROUP BY order_id
+         GROUP BY offer_id, order_id
        )
        SELECT ord.id
        FROM orders ord
        JOIN offers o ON o.id = ord.offer_id
-       LEFT JOIN unit_serials u ON u.order_id = ord.id
+       LEFT JOIN unit_serials u ON u.order_id = ord.id AND u.offer_id = ord.offer_id
        WHERE
          (o.stock_type = 'pooled' AND (ord.serials IS NOT NULL OR u.order_id IS NOT NULL))
          OR (
@@ -252,6 +294,16 @@ describe.skipIf(!databaseUrl)('seedDatabase integration', () => {
          )`,
     );
     expect(serialViolations.rows).toEqual([]);
+
+    // No unit may reference a mismatched offer's order or a non-active (expired/payment_failed) order
+    const orphanUnitOrders = await pool.query<{ offer_id: string; serial: number }>(
+      `SELECT u.offer_id, u.serial
+       FROM units u
+       JOIN orders ord ON ord.id = u.order_id
+       WHERE u.offer_id <> ord.offer_id
+          OR ord.status NOT IN ('reserved', 'confirmed')`,
+    );
+    expect(orphanUnitOrders.rows).toEqual([]);
 
     // 7. Confirmed orders have exact payment amounts, succeeded status, and applied webhook event
     const paymentViolations = await pool.query<{ id: string }>(
@@ -281,7 +333,7 @@ describe.skipIf(!databaseUrl)('seedDatabase integration', () => {
     );
     expect(Number(liveOrders.rows[0]!.c)).toBe(0);
 
-    // 9. At least one gift order with a claimed gift_claims row
+    // 9. At least one gift order with a claimed gift_claims row, and all gift_claims/order timestamps are consistent
     const giftCount = await pool.query<{ c: string }>(
       `SELECT count(*)::text AS c
        FROM gift_claims gc
@@ -289,6 +341,15 @@ describe.skipIf(!databaseUrl)('seedDatabase integration', () => {
        WHERE o.buyer_id <> o.recipient_id AND gc.claimed_at IS NOT NULL`,
     );
     expect(Number(giftCount.rows[0]!.c)).toBeGreaterThanOrEqual(1);
+
+    const invalidGiftOrOrderTime = await pool.query<{ id: string }>(
+      `SELECT o.id
+       FROM orders o
+       LEFT JOIN gift_claims gc ON gc.order_id = o.id
+       WHERE (o.confirmed_at IS NOT NULL AND o.confirmed_at < o.created_at)
+          OR (gc.order_id IS NOT NULL AND (o.buyer_id = o.recipient_id OR (gc.claimed_at IS NOT NULL AND gc.claimed_at > gc.expires_at)))`,
+    );
+    expect(invalidGiftOrOrderTime.rows).toEqual([]);
   }
 
   it('seeds deterministic data satisfying all invariants and is idempotent', async () => {
@@ -303,6 +364,13 @@ describe.skipIf(!databaseUrl)('seedDatabase integration', () => {
 
     await assertAllInvariants(mainPool, baseNow);
 
+    const countQuery = `SELECT
+      (SELECT count(*)::int FROM users) AS users,
+      (SELECT count(*)::int FROM games) AS games,
+      (SELECT count(*)::int FROM offers) AS offers,
+      (SELECT count(*)::int FROM units) AS units,
+      (SELECT count(*)::int FROM orders) AS orders`;
+    const beforeCounts = (await mainPool.query(countQuery)).rows[0];
     const beforeFeatured = await mainPool.query<{ opens_at: Date }>(
       `SELECT opens_at FROM offers WHERE opens_at > $1::timestamptz ORDER BY opens_at ASC LIMIT 1`,
       [baseNow.toISOString()],
@@ -320,6 +388,9 @@ describe.skipIf(!databaseUrl)('seedDatabase integration', () => {
       users: 0,
       orders: 0,
     });
+
+    const afterCounts = (await mainPool.query(countQuery)).rows[0];
+    expect(afterCounts).toEqual(beforeCounts);
 
     const afterFeatured = await mainPool.query<{ opens_at: Date }>(
       `SELECT opens_at FROM offers WHERE opens_at > $1::timestamptz ORDER BY opens_at ASC LIMIT 1`,
