@@ -1,0 +1,105 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import fastifyStatic from '@fastify/static';
+import { HealthResponse } from '@dropvault/shared';
+import Fastify, { type FastifyInstance } from 'fastify';
+import type pg from 'pg';
+import type { Clock } from '../clock.js';
+import type { AppConfig } from '../config.js';
+import { registerErrorHandlers } from './errors.js';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface ServerDeps {
+  config: AppConfig;
+  pool: pg.Pool;
+  clock: Clock;
+  version: string;
+}
+
+export function buildServer(deps: ServerDeps): FastifyInstance {
+  const { config, pool, clock, version } = deps;
+
+  const app = Fastify({
+    logger: {
+      level: config.LOG_LEVEL,
+      redact: [
+        'req.headers.authorization',
+        'req.headers.cookie',
+        'req.headers["x-test-token"]',
+        '*.password',
+      ],
+      ...(process.stdout.isTTY
+        ? { transport: { target: 'pino-pretty', options: { colorize: true } } }
+        : {}),
+    },
+    genReqId: (req) => {
+      const raw = req.headers['x-request-id'];
+      const candidate = Array.isArray(raw) ? raw[0] : raw;
+      return candidate && UUID_RE.test(candidate) ? candidate : randomUUID();
+    },
+  });
+
+  app.addHook('onSend', async (req, reply) => {
+    reply.header('x-request-id', req.id);
+    if (req.url === '/api' || req.url.startsWith('/api/')) {
+      reply.header('Cache-Control', 'no-store');
+    }
+  });
+
+  app.get('/api/health', async (req, reply) => {
+    const serverTime = clock.now().toISOString();
+    const clockOffsetMs = clock.offsetMs();
+
+    try {
+      await pool.query('SELECT 1');
+      const body: HealthResponse = {
+        status: 'ok',
+        db: 'up',
+        serverTime,
+        clockOffsetMs,
+        version,
+      };
+      return reply.code(200).send(body);
+    } catch (err) {
+      req.log.warn({ err }, 'Health check DB query failed');
+      const body: HealthResponse = {
+        status: 'degraded',
+        db: 'down',
+        serverTime,
+        clockOffsetMs,
+        version,
+      };
+      return reply.code(503).send(body);
+    }
+  });
+
+  if (config.WEB_DIST_DIR) {
+    const webRoot = path.resolve(config.WEB_DIST_DIR);
+    const assetsPrefix = `assets${path.sep}`;
+
+    app.register(fastifyStatic, {
+      root: webRoot,
+      wildcard: false,
+      setHeaders: (res, filePath) => {
+        const rel = path.relative(webRoot, filePath);
+        if (rel.startsWith(assetsPrefix)) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else if (path.basename(filePath) === 'index.html') {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    });
+
+    registerErrorHandlers(app, {
+      spaFallback: (_req, reply) => {
+        reply.header('Cache-Control', 'no-cache');
+        return reply.sendFile('index.html');
+      },
+    });
+  } else {
+    registerErrorHandlers(app);
+  }
+
+  return app;
+}
