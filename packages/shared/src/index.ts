@@ -8,6 +8,14 @@ export const ErrorCode = {
   INVALID_CREDENTIALS: 'INVALID_CREDENTIALS',
   SERVER_BUSY: 'SERVER_BUSY',
   INTERNAL: 'INTERNAL',
+  SOLD_OUT: 'SOLD_OUT',
+  NOT_LIVE: 'NOT_LIVE',
+  SERIAL_TAKEN: 'SERIAL_TAKEN',
+  LIMIT_EXCEEDED: 'LIMIT_EXCEEDED',
+  EXPIRED: 'EXPIRED',
+  ALREADY_CLAIMED: 'ALREADY_CLAIMED',
+  GIFT_LINK_INVALID: 'GIFT_LINK_INVALID',
+  CONFLICT: 'CONFLICT',
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
@@ -21,6 +29,14 @@ export const ErrorBody = z.object({
     ErrorCode.INVALID_CREDENTIALS,
     ErrorCode.SERVER_BUSY,
     ErrorCode.INTERNAL,
+    ErrorCode.SOLD_OUT,
+    ErrorCode.NOT_LIVE,
+    ErrorCode.SERIAL_TAKEN,
+    ErrorCode.LIMIT_EXCEEDED,
+    ErrorCode.EXPIRED,
+    ErrorCode.ALREADY_CLAIMED,
+    ErrorCode.GIFT_LINK_INVALID,
+    ErrorCode.CONFLICT,
   ]),
   message: z.string(),
   requestId: z.string(),
@@ -376,6 +392,13 @@ export const CreateOfferRequest = z
 
 export type CreateOfferRequest = z.infer<typeof CreateOfferRequest>;
 
+export const OfferReconcileDto = z.object({
+  ok: z.boolean(),
+  diffs: z.array(z.string()),
+});
+
+export type OfferReconcileDto = z.infer<typeof OfferReconcileDto>;
+
 export const OfferStockResponse = z.object({
   offerId: z.string().uuid(),
   stockType: StockTypeSchema,
@@ -384,7 +407,423 @@ export const OfferStockResponse = z.object({
   reserved: z.number().int().nonnegative(),
   sold: z.number().int().nonnegative(),
   dropState: DropStateSchema,
+  reconcile: OfferReconcileDto,
   serverTime: z.string().datetime(),
 });
 
 export type OfferStockResponse = z.infer<typeof OfferStockResponse>;
+
+// --- Webhook & Gift Enums ---
+
+export const WebhookEventType = {
+  PAYMENT_SUCCEEDED: 'payment.succeeded',
+  PAYMENT_FAILED: 'payment.failed',
+} as const;
+
+export type WebhookEventType = (typeof WebhookEventType)[keyof typeof WebhookEventType];
+
+export const WebhookEventTypeSchema = z.enum([
+  WebhookEventType.PAYMENT_SUCCEEDED,
+  WebhookEventType.PAYMENT_FAILED,
+]);
+
+export const WebhookEventResult = {
+  APPLIED: 'applied',
+  DUPLICATE: 'duplicate',
+  IGNORED_STALE: 'ignored_stale',
+  LATE_REFUND: 'late_refund',
+  UNKNOWN_PAYMENT: 'unknown_payment',
+} as const;
+
+export type WebhookEventResult = (typeof WebhookEventResult)[keyof typeof WebhookEventResult];
+
+export const WebhookEventResultSchema = z.enum([
+  WebhookEventResult.APPLIED,
+  WebhookEventResult.DUPLICATE,
+  WebhookEventResult.IGNORED_STALE,
+  WebhookEventResult.LATE_REFUND,
+  WebhookEventResult.UNKNOWN_PAYMENT,
+]);
+
+export const GiftClaimStatus = {
+  SENT: 'sent',
+  OPENED: 'opened',
+  LINK_EXPIRED: 'link_expired',
+} as const;
+
+export type GiftClaimStatus = (typeof GiftClaimStatus)[keyof typeof GiftClaimStatus];
+
+export const GiftClaimStatusSchema = z.enum([
+  GiftClaimStatus.SENT,
+  GiftClaimStatus.OPENED,
+  GiftClaimStatus.LINK_EXPIRED,
+]);
+
+export const OrderViewerRole = {
+  SELF: 'self',
+  BUYER: 'buyer',
+  RECIPIENT: 'recipient',
+} as const;
+
+export type OrderViewerRole = (typeof OrderViewerRole)[keyof typeof OrderViewerRole];
+
+export const OrderViewerRoleSchema = z.enum([
+  OrderViewerRole.SELF,
+  OrderViewerRole.BUYER,
+  OrderViewerRole.RECIPIENT,
+]);
+
+// --- Reserve & Checkout DTOs ---
+
+export const ReserveOfferRequest = z
+  .object({
+    quantity: z.number().int().positive().max(100).optional(),
+    serials: z.array(z.number().int().positive().max(10_000)).min(1).max(100).optional(),
+    recipientUsername: z.string().trim().min(1).max(64).optional(),
+    recipientId: z.string().uuid().optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.quantity === undefined && val.serials === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['quantity'],
+        message: 'Either quantity or serials is required',
+      });
+    }
+    if (
+      val.quantity !== undefined &&
+      val.serials !== undefined &&
+      val.serials.length !== val.quantity
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['quantity'],
+        message: 'quantity must match serials length when both are provided',
+      });
+    }
+    if (val.serials !== undefined && new Set(val.serials).size !== val.serials.length) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['serials'],
+        message: 'serials must not contain duplicates',
+      });
+    }
+    if (val.recipientId !== undefined && val.recipientUsername !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['recipientUsername'],
+        message: 'Provide either recipientId or recipientUsername, not both',
+      });
+    }
+  });
+
+export type ReserveOfferRequest = z.infer<typeof ReserveOfferRequest>;
+
+export const ReserveOrderResponse = z.object({
+  orderId: z.string().uuid(),
+  offerId: z.string().uuid(),
+  buyerId: z.string().uuid(),
+  recipientId: z.string().uuid(),
+  isGift: z.boolean(),
+  quantity: z.number().int().positive(),
+  serials: z.array(z.number().int().positive()).nullable(),
+  amountCents: z.number().int().positive(),
+  status: OrderStatusSchema,
+  createdAt: z.string().datetime(),
+  expiresAt: z.string().datetime(),
+  serverTime: z.string().datetime(),
+});
+
+export type ReserveOrderResponse = z.infer<typeof ReserveOrderResponse>;
+
+export const CheckoutResponse = z.object({
+  paymentId: z.string().uuid(),
+  orderId: z.string().uuid(),
+  amountCents: z.number().int().positive(),
+  status: PayStatusSchema,
+  payUrl: z.string().url(),
+  expiresAt: z.string().datetime(),
+  serverTime: z.string().datetime(),
+});
+
+export type CheckoutResponse = z.infer<typeof CheckoutResponse>;
+
+// --- Orders, Receipts & Gift Claim DTOs ---
+
+export const CounterpartyDto = z.object({
+  username: z.string(),
+  displayName: z.string(),
+});
+
+export type CounterpartyDto = z.infer<typeof CounterpartyDto>;
+
+export const MyOrderDto = z.object({
+  id: z.string().uuid(),
+  offerId: z.string().uuid(),
+  offerTitle: z.string(),
+  gameSlug: z.string(),
+  gameName: z.string(),
+  stockType: StockTypeSchema,
+  quantity: z.number().int().positive(),
+  serials: z.array(z.number().int().positive()).nullable(),
+  amountCents: z.number().int().positive(),
+  status: OrderStatusSchema,
+  paymentStatus: PayStatusSchema.nullable(),
+  refundedLate: z.boolean(),
+  isGift: z.boolean(),
+  viewerRole: OrderViewerRoleSchema,
+  counterparty: CounterpartyDto.nullable(),
+  receiptId: z.string().nullable(),
+  giftClaimStatus: GiftClaimStatusSchema.nullable(),
+  giftClaimedAt: z.string().datetime().nullable(),
+  giftClaimExpiresAt: z.string().datetime().nullable(),
+  createdAt: z.string().datetime(),
+  expiresAt: z.string().datetime(),
+  confirmedAt: z.string().datetime().nullable(),
+});
+
+export type MyOrderDto = z.infer<typeof MyOrderDto>;
+
+export const MyOrdersResponse = z.object({
+  items: z.array(MyOrderDto),
+  serverTime: z.string().datetime(),
+});
+
+export type MyOrdersResponse = z.infer<typeof MyOrdersResponse>;
+
+export const OrderDetailResponse = z.object({
+  order: MyOrderDto,
+  serverTime: z.string().datetime(),
+});
+
+export type OrderDetailResponse = z.infer<typeof OrderDetailResponse>;
+
+export const ReceiptDto = z.object({
+  receiptId: z.string(),
+  qrPayload: z.string(),
+  orderId: z.string().uuid(),
+  offerId: z.string().uuid(),
+  offerTitle: z.string(),
+  gameName: z.string(),
+  stockType: StockTypeSchema,
+  quantity: z.number().int().positive(),
+  serials: z.array(z.number().int().positive()).nullable(),
+  amountCents: z.number().int().positive(),
+  confirmedAt: z.string().datetime(),
+  recipient: z.object({
+    id: z.string().uuid(),
+    username: z.string(),
+    displayName: z.string(),
+  }),
+  isGift: z.boolean(),
+  giftedBy: CounterpartyDto.nullable(),
+});
+
+export type ReceiptDto = z.infer<typeof ReceiptDto>;
+
+export const ClaimGiftRequest = z.object({
+  token: z.string().trim().min(1).max(256),
+});
+
+export type ClaimGiftRequest = z.infer<typeof ClaimGiftRequest>;
+
+export const ClaimGiftResponse = z.object({
+  orderId: z.string().uuid(),
+  receiptId: z.string(),
+  claimedAt: z.string().datetime(),
+  receipt: ReceiptDto,
+});
+
+export type ClaimGiftResponse = z.infer<typeof ClaimGiftResponse>;
+
+// --- Webhook & Refund DTOs ---
+
+export const PaymentWebhookPayload = z.object({
+  eventId: z.string().min(1).max(128),
+  type: WebhookEventTypeSchema,
+  paymentId: z.string().uuid(),
+  amountCents: z.number().int().positive().max(PG_INT4_MAX),
+});
+
+export type PaymentWebhookPayload = z.infer<typeof PaymentWebhookPayload>;
+
+export const WebhookAckResponse = z.object({
+  received: z.literal(true),
+  result: WebhookEventResultSchema,
+});
+
+export type WebhookAckResponse = z.infer<typeof WebhookAckResponse>;
+
+export const ProviderRefundRequest = z.object({
+  paymentId: z.string().uuid(),
+  amountCents: z.number().int().positive(),
+});
+
+export type ProviderRefundRequest = z.infer<typeof ProviderRefundRequest>;
+
+export const ProviderRefundResponse = z.object({
+  refundRef: z.string().min(1),
+  status: z.literal('refunded'),
+});
+
+export type ProviderRefundResponse = z.infer<typeof ProviderRefundResponse>;
+
+// --- Reconciliation, Admin Orders & Test Control DTOs ---
+
+export const OfferInvariantsResponse = z.object({
+  ok: z.boolean(),
+  offerId: z.string().uuid(),
+  stockType: StockTypeSchema,
+  counters: z.object({
+    total: z.number().int(),
+    available: z.number().int(),
+    reserved: z.number().int(),
+    sold: z.number().int(),
+  }),
+  recomputed: z.object({
+    ordersReserved: z.number().int(),
+    ordersConfirmed: z.number().int(),
+    usageHeld: z.number().int(),
+    usagePurchased: z.number().int(),
+    limitViolations: z.number().int(),
+    unitsTotal: z.number().int().nullable(),
+    unitsAvailable: z.number().int().nullable(),
+    unitsReserved: z.number().int().nullable(),
+    unitsSold: z.number().int().nullable(),
+    mismatchedUnitOrders: z.number().int().nullable(),
+  }),
+  diffs: z.array(z.string()),
+});
+
+export type OfferInvariantsResponse = z.infer<typeof OfferInvariantsResponse>;
+
+export const AdminOrdersQuery = z.object({
+  offerId: z.preprocess(emptyToUndefined, z.string().uuid().optional()),
+  status: z.preprocess(emptyToUndefined, OrderStatusSchema.optional()),
+  paymentStatus: z.preprocess(emptyToUndefined, PayStatusSchema.optional()),
+  page: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(100_000).default(1)),
+  pageSize: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(100).default(25)),
+});
+
+export type AdminOrdersQuery = z.infer<typeof AdminOrdersQuery>;
+
+export const AdminWebhookEventDto = z.object({
+  id: z.string(),
+  providerEventId: z.string(),
+  eventType: z.string(),
+  receivedAt: z.string().datetime(),
+  result: WebhookEventResultSchema,
+});
+
+export type AdminWebhookEventDto = z.infer<typeof AdminWebhookEventDto>;
+
+export const AdminOrderDto = z.object({
+  id: z.string().uuid(),
+  offerId: z.string().uuid(),
+  offerTitle: z.string(),
+  buyer: z.object({
+    id: z.string().uuid(),
+    username: z.string(),
+    displayName: z.string(),
+  }),
+  recipient: z.object({
+    id: z.string().uuid(),
+    username: z.string(),
+    displayName: z.string(),
+  }),
+  isGift: z.boolean(),
+  quantity: z.number().int().positive(),
+  serials: z.array(z.number().int().positive()).nullable(),
+  amountCents: z.number().int().positive(),
+  status: OrderStatusSchema,
+  createdAt: z.string().datetime(),
+  expiresAt: z.string().datetime(),
+  confirmedAt: z.string().datetime().nullable(),
+  receiptId: z.string().nullable(),
+  refundedLate: z.boolean(),
+  payment: z
+    .object({
+      id: z.string().uuid(),
+      status: PayStatusSchema,
+      amountCents: z.number().int().positive(),
+      refundRef: z.string().nullable(),
+      createdAt: z.string().datetime(),
+      updatedAt: z.string().datetime(),
+    })
+    .nullable(),
+  webhookEvents: z.array(AdminWebhookEventDto),
+});
+
+export type AdminOrderDto = z.infer<typeof AdminOrderDto>;
+
+export const AdminOrdersResponse = z.object({
+  items: z.array(AdminOrderDto),
+  total: z.number().int().nonnegative(),
+  page: z.number().int().positive(),
+  pageSize: z.number().int().positive(),
+  serverTime: z.string().datetime(),
+});
+
+export type AdminOrdersResponse = z.infer<typeof AdminOrdersResponse>;
+
+export const TestClockResponse = z.object({
+  serverTime: z.string().datetime(),
+  nowMs: z.number().int(),
+  offsetMs: z.number().int().nonnegative(),
+});
+
+export type TestClockResponse = z.infer<typeof TestClockResponse>;
+
+export const TestClockAdvanceRequest = z.object({
+  ms: z
+    .number()
+    .int()
+    .positive()
+    .max(365 * 24 * 3_600_000),
+});
+
+export type TestClockAdvanceRequest = z.infer<typeof TestClockAdvanceRequest>;
+
+export const TestClockAdvanceResponse = TestClockResponse.extend({
+  expiredCount: z.number().int().nonnegative(),
+});
+
+export type TestClockAdvanceResponse = z.infer<typeof TestClockAdvanceResponse>;
+
+export const TestCreatePlayersRequest = z.object({
+  count: z.number().int().min(1).max(1000),
+  prefix: z.string().trim().min(1).max(32).optional(),
+});
+
+export type TestCreatePlayersRequest = z.infer<typeof TestCreatePlayersRequest>;
+
+export const TestCreatedPlayerDto = z.object({
+  id: z.string().uuid(),
+  username: z.string(),
+  displayName: z.string(),
+  cookie: z.string(),
+});
+
+export type TestCreatedPlayerDto = z.infer<typeof TestCreatedPlayerDto>;
+
+export const TestCreatePlayersResponse = z.object({
+  players: z.array(TestCreatedPlayerDto),
+});
+
+export type TestCreatePlayersResponse = z.infer<typeof TestCreatePlayersResponse>;
+
+// --- Canonical Signing Payload Builders (browser-safe) ---
+
+export function buildCheckoutPayUrlCanonical(params: {
+  paymentId: string;
+  orderId: string;
+  amountCents: number;
+  expiresAt: string;
+  returnUrl: string;
+}): string {
+  return `${params.paymentId}|${params.orderId}|${params.amountCents}|${params.expiresAt}|${params.returnUrl}`;
+}
+
+export function buildWebhookSignaturePayload(timestampSec: number, rawBody: string): string {
+  return `${timestampSec}.${rawBody}`;
+}
