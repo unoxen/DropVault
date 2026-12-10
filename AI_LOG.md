@@ -1360,3 +1360,939 @@ After you finish, validate the plan with [test-audit](slashCommand;test-audit) a
 Address proposed fixes and add missing test cases
 
 After each fix and a new test case run `/test-audit`  to make sure no new issue comes up.
+
+
+## DropVault Step 4 Inventory, Payments, Webhooks, Refunds, Gifts And Test Controls
+
+### Prompt 1
+````
+/goal 
+# Prompt — DropVault Step 4: Inventory Core, Checkout, Sweeper, Webhooks, Refunds, Gifts & Test Controls
+
+> Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the planning conversation.
+
+---
+
+You are implementing **step 4 (inventory core, payments/webhooks, auto-refunds, gifts, admin orders/reconcile, and test controls)** of **DropVault** in `/Users/admin/Projects/DropVault`. Steps 1–3 (workspace skeleton, Docker stack, `0001_init.sql`, scrypt/seed, `ControllableClock`, auth/sessions/RBAC, catalog, and admin drop creation) are already committed on `main` (`69025fc`). Read `AGENTS.md` first and follow every rule in it.
+
+Your job in this step is:
+1. Shared DTOs, error codes, and browser-safe signing payload builders in `packages/shared/src/index.ts`.
+2. Config additions (`PAYMENTS_PUBLIC_URL`, `PAYMENTS_INTERNAL_URL`) + small Step 3 review cleanups (`errors.ts` 404 mapping, `bootstrapApp` error cleanup, `x-api-key` pino redaction).
+3. Inventory reservation (`POST /api/offers/:id/reserve`) — pooled, numbered (specific serials all-or-nothing or "any available"), single-statement per-player limit charged to recipient, gift recipient lookup, required `Idempotency-Key` header.
+4. Idempotent checkout (`POST /api/orders/:id/checkout`) — returns signed pay URL to `payments-mock` with zero outbound HTTP while holding a DB connection.
+5. Shared `releaseOrder()` transition + 1 s single-flight in-process sweeper + deterministic `sweepNow()`.
+6. Pure `nextPaymentState` state machine + `POST /api/webhooks/payments` (HMAC-SHA256 over raw body, wall-clock skew ≤ 5 min, append-only `webhook_events`, `FOR UPDATE` on `payments`, order confirmation + `receipt_id` + `gift_claims` + post-commit `gift.link_issued` log line, late payment → `refund_pending`).
+7. Background auto-refund worker (runs after commit with zero DB connection held during outbound HTTP to `POST /refunds`).
+8. Viewer-shaped player endpoints: `GET /api/orders` (My purchases: buyer OR confirmed recipient), `GET /api/orders/:id`, `GET /api/receipts/:id`, `POST /api/gifts/claim` (atomic single-statement claim; wrong user gets `404` without consuming token).
+9. Shared `computeOfferInvariants()` reconciliation helper + updated `GET /api/admin/offers/:id/stock` (adds `reconcile`) + `GET /api/admin/orders` (with payment status and full webhook history).
+10. Test-only `/__test/*` routes (mounted only when `TEST_CONTROLS=true`, protected by `X-Test-Token` via `timingSafeEqual`).
+11. Unit tests (`nextPaymentState`, `signing`, `sweeper` + `sweepNow` with fake clock, `refundWorker` with mock provider) and DB integration tests covering every invariant, concurrency race, late payment, wrong-user gift claim, authorization boundary, and test control.
+
+No `apps/payments-mock` route implementation (Step 5), no proof tests or verify skills (Step 6), and no `apps/web` UI changes (Steps 7–8) in this step.
+
+---
+
+## 0. Non-negotiable invariants & ground rules
+
+- **Minimal, scoped diff.** Touch only files required for Step 4. Do not touch `apps/payments-mock` or `apps/web`.
+- **Single conditional `UPDATE`/upsert per state change**, guarded by the expected from-state, in a short `READ COMMITTED` transaction. Never do read-then-write in application code for stock, limits, orders, payments, or gift claims.
+- **Global lock order on EVERY code path:** `payment → order → usage → units → offer`. Numbered serials are ALWAYS locked in ascending `serial` order (`ORDER BY serial ASC`).
+- **No external I/O (HTTP, provider calls, gift-link logging) while holding a pooled DB connection or inside a transaction.** All side effects (outbound `/refunds` HTTP, `gift.link_issued` log line) run strictly after commit.
+- **Time comes only from `Clock`, read ONCE per unit of work** (once per request, sweeper tick, `sweepNow` fresh run, or webhook) and passed into SQL as a parameter. Never use SQL `now()` or `Date.now()` in domain code. **Exception:** webhook HMAC timestamp skew (`<= 300s`) MUST use real wall-clock `Date.now()`, never `clock.now()`.
+- **Authorization enforced on the server:** unauthorized player resources (`orders`, `receipts`, `checkout`, wrong-user `gifts/claim`) return `404`, NEVER `403`. `/api/admin/*` enforces `requireRole(UserRole.ADMIN)` (`401`/`403`).
+- **No secret leakage:** never log `WEBHOOK_SECRET`, `PROVIDER_API_KEY`, `TEST_CONTROL_TOKEN`, session cookies, or `x-api-key`. (`gift.link_issued` intentionally logs `claimUrl` post-commit per the approved design.)
+- **Verify before claiming.** Run every command in §11 and report actual output.
+- **Stop when stuck.** If the same failure occurs twice or a requirement conflicts with existing code, stop and report.
+- **Real commit history.** Make small conventional commits as listed in §12. Do not squash, do not push.
+
+---
+
+## 1. Shared schemas, error codes & signing payload builders (`packages/shared/src/index.ts`)
+
+Keep `@dropvault/shared` 100% browser-safe (no `node:*` imports). Keep all existing exports intact and add:
+
+### 1.1 Expanded `ErrorCode` & `ErrorBody`
+Add to `ErrorCode` (and `ErrorBody.shape.code`):
+- `SOLD_OUT: 'SOLD_OUT'`
+- `NOT_LIVE: 'NOT_LIVE'`
+- `SERIAL_TAKEN: 'SERIAL_TAKEN'`
+- `LIMIT_EXCEEDED: 'LIMIT_EXCEEDED'`
+- `EXPIRED: 'EXPIRED'`
+- `ALREADY_CLAIMED: 'ALREADY_CLAIMED'`
+- `GIFT_LINK_INVALID: 'GIFT_LINK_INVALID'`
+- `CONFLICT: 'CONFLICT'`
+
+### 1.2 Webhook & Gift enums
+- `WebhookEventType`: `{ PAYMENT_SUCCEEDED: 'payment.succeeded', PAYMENT_FAILED: 'payment.failed' }` (`WebhookEventTypeSchema`) — matches `apps/api/src/db/seed.ts`.
+- `WebhookEventResult`: `{ APPLIED: 'applied', DUPLICATE: 'duplicate', IGNORED_STALE: 'ignored_stale', LATE_REFUND: 'late_refund', UNKNOWN_PAYMENT: 'unknown_payment' }` (`WebhookEventResultSchema`) — matches `0001_init.sql` CHECK constraint.
+- `GiftClaimStatus`: `{ SENT: 'sent', OPENED: 'opened', LINK_EXPIRED: 'link_expired' }` (`GiftClaimStatusSchema`).
+- `OrderViewerRole`: `{ SELF: 'self', BUYER: 'buyer', RECIPIENT: 'recipient' }` (`OrderViewerRoleSchema`).
+
+### 1.3 Reserve & Checkout DTOs
+- `ReserveOfferRequest`:
+  ```ts
+  export const ReserveOfferRequest = z
+    .object({
+      quantity: z.number().int().positive().max(100).optional(),
+      serials: z.array(z.number().int().positive().max(10_000)).min(1).max(100).optional(),
+      recipientUsername: z.string().trim().min(1).max(64).optional(),
+      recipientId: z.string().uuid().optional(),
+    })
+    .superRefine((val, ctx) => {
+      if (val.quantity === undefined && val.serials === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['quantity'],
+          message: 'Either quantity or serials is required',
+        });
+      }
+      if (val.quantity !== undefined && val.serials !== undefined && val.serials.length !== val.quantity) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['quantity'],
+          message: 'quantity must match serials length when both are provided',
+        });
+      }
+      if (val.serials !== undefined && new Set(val.serials).size !== val.serials.length) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['serials'],
+          message: 'serials must not contain duplicates',
+        });
+      }
+      if (val.recipientId !== undefined && val.recipientUsername !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['recipientUsername'],
+          message: 'Provide either recipientId or recipientUsername, not both',
+        });
+      }
+    });
+  ```
+- `ReserveOrderResponse`:
+  ```ts
+  {
+    orderId: z.string().uuid(),
+    offerId: z.string().uuid(),
+    buyerId: z.string().uuid(),
+    recipientId: z.string().uuid(),
+    isGift: z.boolean(),
+    quantity: z.number().int().positive(),
+    serials: z.array(z.number().int().positive()).nullable(),
+    amountCents: z.number().int().positive(),
+    status: OrderStatusSchema,
+    createdAt: z.string().datetime(),
+    expiresAt: z.string().datetime(),
+    serverTime: z.string().datetime(),
+  }
+  ```
+- `CheckoutResponse`:
+  ```ts
+  {
+    paymentId: z.string().uuid(),
+    orderId: z.string().uuid(),
+    amountCents: z.number().int().positive(),
+    status: PayStatusSchema,
+    payUrl: z.string().url(),
+    expiresAt: z.string().datetime(),
+    serverTime: z.string().datetime(),
+  }
+  ```
+
+### 1.4 Orders, Receipts & Gift Claim DTOs
+- `CounterpartyDto`: `{ username: z.string(), displayName: z.string() }`
+- `MyOrderDto`:
+  ```ts
+  {
+    id: z.string().uuid(),
+    offerId: z.string().uuid(),
+    offerTitle: z.string(),
+    gameSlug: z.string(),
+    gameName: z.string(),
+    stockType: StockTypeSchema,
+    quantity: z.number().int().positive(),
+    serials: z.array(z.number().int().positive()).nullable(),
+    amountCents: z.number().int().positive(),
+    status: OrderStatusSchema,
+    paymentStatus: PayStatusSchema.nullable(),
+    refundedLate: z.boolean(),
+    isGift: z.boolean(),
+    viewerRole: OrderViewerRoleSchema,
+    counterparty: CounterpartyDto.nullable(),
+    receiptId: z.string().nullable(),
+    giftClaimStatus: GiftClaimStatusSchema.nullable(),
+    giftClaimedAt: z.string().datetime().nullable(),
+    giftClaimExpiresAt: z.string().datetime().nullable(),
+    createdAt: z.string().datetime(),
+    expiresAt: z.string().datetime(),
+    confirmedAt: z.string().datetime().nullable(),
+  }
+  ```
+- `MyOrdersResponse`: `{ items: z.array(MyOrderDto), serverTime: z.string().datetime() }`
+- `OrderDetailResponse`: `{ order: MyOrderDto, serverTime: z.string().datetime() }`
+- `ReceiptDto`:
+  ```ts
+  {
+    receiptId: z.string(),
+    qrPayload: z.string(),
+    orderId: z.string().uuid(),
+    offerId: z.string().uuid(),
+    offerTitle: z.string(),
+    gameName: z.string(),
+    stockType: StockTypeSchema,
+    quantity: z.number().int().positive(),
+    serials: z.array(z.number().int().positive()).nullable(),
+    amountCents: z.number().int().positive(),
+    confirmedAt: z.string().datetime(),
+    recipient: z.object({ id: z.string().uuid(), username: z.string(), displayName: z.string() }),
+    isGift: z.boolean(),
+    giftedBy: CounterpartyDto.nullable(),
+  }
+  ```
+- `ClaimGiftRequest`: `{ token: z.string().trim().min(1).max(256) }`
+- `ClaimGiftResponse`: `{ orderId: z.string().uuid(), receiptId: z.string(), claimedAt: z.string().datetime(), receipt: ReceiptDto }`
+
+### 1.5 Webhook & Refund DTOs
+- `PaymentWebhookPayload`:
+  ```ts
+  {
+    eventId: z.string().min(1).max(128),
+    type: WebhookEventTypeSchema,
+    paymentId: z.string().uuid(),
+    amountCents: z.number().int().positive().max(PG_INT4_MAX),
+  }
+  ```
+- `WebhookAckResponse`: `{ received: z.literal(true), result: WebhookEventResultSchema }`
+- `ProviderRefundRequest`: `{ paymentId: z.string().uuid(), amountCents: z.number().int().positive() }`
+- `ProviderRefundResponse`: `{ refundRef: z.string().min(1), status: z.literal('refunded') }`
+
+### 1.6 Reconciliation, Admin Orders & Test Control DTOs
+- `OfferReconcileDto`: `{ ok: z.boolean(), diffs: z.array(z.string()) }`
+- Extend `OfferStockResponse` by adding `reconcile: OfferReconcileDto`.
+- `OfferInvariantsResponse`:
+  ```ts
+  {
+    ok: z.boolean(),
+    offerId: z.string().uuid(),
+    stockType: StockTypeSchema,
+    counters: z.object({ total: z.number().int(), available: z.number().int(), reserved: z.number().int(), sold: z.number().int() }),
+    recomputed: z.object({
+      ordersReserved: z.number().int(),
+      ordersConfirmed: z.number().int(),
+      usageHeld: z.number().int(),
+      usagePurchased: z.number().int(),
+      limitViolations: z.number().int(),
+      unitsTotal: z.number().int().nullable(),
+      unitsAvailable: z.number().int().nullable(),
+      unitsReserved: z.number().int().nullable(),
+      unitsSold: z.number().int().nullable(),
+      mismatchedUnitOrders: z.number().int().nullable(),
+    }),
+    diffs: z.array(z.string()),
+  }
+  ```
+- `AdminOrdersQuery`:
+  - `offerId`: optional UUID (empty string → `undefined`)
+  - `status`: optional `OrderStatusSchema` (empty string → `undefined`)
+  - `paymentStatus`: optional `PayStatusSchema` (empty string → `undefined`)
+  - `page`: coerced int `1..100_000`, default `1`
+  - `pageSize`: coerced int `1..100`, default `25`
+- `AdminWebhookEventDto`: `{ id: z.string(), providerEventId: z.string(), eventType: z.string(), receivedAt: z.string().datetime(), result: WebhookEventResultSchema }`
+- `AdminOrderDto`:
+  ```ts
+  {
+    id: z.string().uuid(),
+    offerId: z.string().uuid(),
+    offerTitle: z.string(),
+    buyer: z.object({ id: z.string().uuid(), username: z.string(), displayName: z.string() }),
+    recipient: z.object({ id: z.string().uuid(), username: z.string(), displayName: z.string() }),
+    isGift: z.boolean(),
+    quantity: z.number().int().positive(),
+    serials: z.array(z.number().int().positive()).nullable(),
+    amountCents: z.number().int().positive(),
+    status: OrderStatusSchema,
+    createdAt: z.string().datetime(),
+    expiresAt: z.string().datetime(),
+    confirmedAt: z.string().datetime().nullable(),
+    receiptId: z.string().nullable(),
+    refundedLate: z.boolean(),
+    payment: z
+      .object({
+        id: z.string().uuid(),
+        status: PayStatusSchema,
+        amountCents: z.number().int().positive(),
+        refundRef: z.string().nullable(),
+        createdAt: z.string().datetime(),
+        updatedAt: z.string().datetime(),
+      })
+      .nullable(),
+    webhookEvents: z.array(AdminWebhookEventDto),
+  }
+  ```
+- `AdminOrdersResponse`: `{ items: z.array(AdminOrderDto), total: z.number().int().nonnegative(), page: z.number().int().positive(), pageSize: z.number().int().positive(), serverTime: z.string().datetime() }`
+- Test Control DTOs:
+  - `TestClockResponse`: `{ serverTime: z.string().datetime(), nowMs: z.number().int(), offsetMs: z.number().int().nonnegative() }`
+  - `TestClockAdvanceRequest`: `{ ms: z.number().int().positive().max(365 * 24 * 3_600_000) }`
+  - `TestClockAdvanceResponse`: `TestClockResponse.extend({ expiredCount: z.number().int().nonnegative() })`
+  - `TestCreatePlayersRequest`: `{ count: z.number().int().min(1).max(1000), prefix: z.string().trim().min(1).max(32).optional() }`
+  - `TestCreatedPlayerDto`: `{ id: z.string().uuid(), username: z.string(), displayName: z.string(), cookie: z.string() }`
+  - `TestCreatePlayersResponse`: `{ players: z.array(TestCreatedPlayerDto) }`
+
+### 1.7 Pure canonical signing string helpers (browser-safe, shared with Step 5 `payments-mock`)
+Export two pure string-formatting functions so API and `payments-mock` never drift:
+- `buildCheckoutPayUrlCanonical(params: { paymentId: string; orderId: string; amountCents: number; expiresAt: string; returnUrl: string }): string`
+  → `${params.paymentId}|${params.orderId}|${params.amountCents}|${params.expiresAt}|${params.returnUrl}`
+- `buildWebhookSignaturePayload(timestampSec: number, rawBody: string): string`
+  → `${timestampSec}.${rawBody}`
+
+---
+
+## 2. Config, error handler & boot cleanup
+
+### 2.1 `apps/api/src/config.ts`, `.env.example`, `compose.yaml`
+- Add to `EnvSchema` in `apps/api/src/config.ts`:
+  - `PAYMENTS_PUBLIC_URL: z.string().url().default('http://localhost:4000')` (or required URL with `.env.example` + `compose.yaml` + all test fixtures updated — prefer **required `z.string().url()`** per AGENTS.md "Never hard-code URLs", and add it to `.env.example`, `compose.yaml`, and all 8 `apps/api/test/` config fixtures: `config.test.ts`, `health.test.ts`, `errors.test.ts`, `main.test.ts`, `pool.int.test.ts`, `auth.int.test.ts`, `catalog.int.test.ts`, `admin-offers.int.test.ts`!).
+  - `PAYMENTS_INTERNAL_URL: z.string().url()` (required — same parity across `.env.example`, `compose.yaml`, and the 8 test files).
+- `.env.example`:
+  ```env
+  # Public URL of payments-mock for browser checkout redirects
+  PAYMENTS_PUBLIC_URL=http://localhost:4000
+  # Internal URL of payments-mock for server-to-server refund calls
+  PAYMENTS_INTERNAL_URL=http://localhost:4000
+  ```
+- `compose.yaml` under `api.environment`:
+  ```yaml
+  PAYMENTS_PUBLIC_URL: ${PAYMENTS_PUBLIC_URL:-http://localhost:4000}
+  PAYMENTS_INTERNAL_URL: http://payments-mock:4000
+  ```
+- Note: if a developer already has an existing local `.env` without those two keys, remind yourself in verification to re-run `./scripts/bootstrap.sh --force` or append them to `.env` before running `pnpm test` / `docker compose up`.
+
+### 2.2 Minor Step 3 review cleanups
+- `apps/api/src/http/errors.ts`: in the `statusCode >= 400 && statusCode < 500` branch, map `statusCode === 404` to `ErrorCode.NOT_FOUND` (keep all other 4xx Fastify parse/media-type errors as `ErrorCode.VALIDATION_FAILED`).
+- `apps/api/src/http/server.ts`: add `'req.headers["x-api-key"]'` to pino `redact`.
+- `apps/api/src/auth/middleware.ts`: also skip session lookup for `pathname === '/api/webhooks/payments'` (webhooks authenticate via HMAC, not session cookies).
+- `apps/api/src/main.ts`:
+  - In `bootstrapApp()`: wrap `runMigrationsFn` / `seedDatabaseFn` in `try { ... } catch (err) { await app.close().catch(() => {}); await pool.end().catch(() => {}); throw err; }` so failed boots do not leak resources.
+  - Start background workers (`sweeper.start()` and `refundWorker.start()`) ONLY in `main()` after `bootstrapApp()` succeeds (never auto-start intervals inside `buildServer()` by default, so unit/inject tests with `dummyPool` never spawn background timers; `buildServer()` registers `app.addHook('onClose', async () => { await sweeper.stop(); await refundWorker.stop(); })` so `app.close()` cleanly drains and stops them if started).
+
+---
+
+## 3. Signing & Payment State Machine (`apps/api/src/payments/`)
+
+### 3.1 `apps/api/src/payments/signing.ts`
+- `signCheckoutPayUrl(config: Pick<AppConfig, 'PAYMENTS_PUBLIC_URL' | 'PUBLIC_APP_URL' | 'WEBHOOK_SECRET'>, params: { paymentId: string; orderId: string; amountCents: number; expiresAt: Date; requestId: string }): string`:
+  - `returnUrl = `${config.PUBLIC_APP_URL.replace(/\/$/, '')}/orders/${params.orderId}``
+  - `expiresAtIso = params.expiresAt.toISOString()`
+  - `canonical = buildCheckoutPayUrlCanonical({ paymentId: params.paymentId, orderId: params.orderId, amountCents: params.amountCents, expiresAt: expiresAtIso, returnUrl })`
+  - `sig = createHmac('sha256', config.WEBHOOK_SECRET).update(canonical, 'utf8').digest('hex')`
+  - Construct URL `${config.PAYMENTS_PUBLIC_URL.replace(/\/$/, '')}/pay` with query params `paymentId`, `orderId`, `amountCents`, `expiresAt`, `returnUrl`, `requestId`, `sig`.
+- `signWebhookHeader(secret: string, rawBody: string | Buffer, timestampSec: number): string`:
+  - Computes `v1 = createHmac('sha256', secret).update(`${timestampSec}.`).update(rawBody).digest('hex')`.
+  - Returns `t=${timestampSec},v1=${v1}`. (Useful in tests too!)
+- `verifyWebhookSignature(options: { header: string | undefined; rawBody: Buffer; secret: string; nowWallMs?: number; maxSkewSec?: number }): { ok: true; timestampSec: number } | { ok: false; reason: string }`:
+  - Strictly parse `t=<digits>,v1=<64-hex-chars>` (allowing optional whitespace around comma only, rejecting missing/extra parts or non-integer `t` or invalid hex).
+  - Default `nowWallMs = Date.now()` (**real wall-clock time**, NEVER `Clock`), `maxSkewSec = 300`.
+  - Reject if `Math.abs(Math.floor(nowWallMs / 1000) - timestampSec) > maxSkewSec`.
+  - Compute expected HMAC digest `Buffer` (32 bytes) over `${timestampSec}.` + `rawBody`.
+  - Decode `v1` to `Buffer` (32 bytes) and verify `expected.length === provided.length && timingSafeEqual(expected, provided)`.
+
+### 3.2 `apps/api/src/payments/state-machine.ts` (pure, zero I/O)
+Export:
+```ts
+export type PaymentTransitionAction = 'confirm_order' | 'fail_and_release_order' | 'mark_refund_pending' | 'none';
+
+export interface PaymentTransitionDecision {
+  nextStatus: PayStatus;
+  action: PaymentTransitionAction;
+  webhookResult: WebhookEventResult;
+}
+
+export function nextPaymentState(input: {
+  currentStatus: PayStatus;
+  eventType: WebhookEventType;
+  orderConfirmable: boolean;
+  isExactDuplicate: boolean;
+}): PaymentTransitionDecision
+```
+Exact truth table:
+1. If `isExactDuplicate === true`: `{ nextStatus: currentStatus, action: 'none', webhookResult: 'duplicate' }`.
+2. `currentStatus === 'pending'`:
+   - `payment.succeeded` & `orderConfirmable === true` → `{ nextStatus: 'succeeded', action: 'confirm_order', webhookResult: 'applied' }`
+   - `payment.succeeded` & `orderConfirmable === false` → `{ nextStatus: 'refund_pending', action: 'mark_refund_pending', webhookResult: 'late_refund' }`
+   - `payment.failed` → `{ nextStatus: 'failed', action: 'fail_and_release_order', webhookResult: 'applied' }`
+3. `currentStatus === 'failed'`:
+   - `payment.succeeded` → `{ nextStatus: 'refund_pending', action: 'mark_refund_pending', webhookResult: 'late_refund' }` (captured money dominates)
+   - `payment.failed` → `{ nextStatus: 'failed', action: 'none', webhookResult: 'duplicate' }`
+4. `currentStatus === 'succeeded' | 'refund_pending' | 'refunded'`:
+   - `payment.succeeded` → `{ nextStatus: currentStatus, action: 'none', webhookResult: 'duplicate' }`
+   - `payment.failed` → `{ nextStatus: currentStatus, action: 'none', webhookResult: 'ignored_stale' }`
+
+---
+
+## 4. Inventory Core: Reserve, Release, Checkout (`apps/api/src/services/inventory.ts`)
+
+### 4.1 `releaseOrder(client, orderId, targetStatus, now)`
+Shared by the sweeper (`targetStatus = 'expired'`), `sweepNow()`, webhook `payment.failed` (`targetStatus = 'payment_failed'`), and late-webhook expiry cleanup (`targetStatus = 'expired'`).
+Runs inside caller's `READ COMMITTED` transaction, preserving lock order `order → usage → units → offer`:
+1. Conditional `UPDATE orders`:
+   ```sql
+   UPDATE orders
+   SET status = $2::order_status
+   WHERE id = $1
+     AND status = 'reserved'
+     AND ($2::order_status <> 'expired' OR expires_at <= $3)
+   RETURNING id, offer_id, recipient_id, quantity, serials
+   ```
+   - If `0` rows returned → return `{ released: false }` (idempotent no-op).
+2. `UPDATE player_offer_usage SET held = held - $3 WHERE offer_id = $1 AND player_id = $2 AND held >= $3` (assert `rowCount === 1`, else throw an invariant error so tx rolls back).
+3. If `row.serials !== null`:
+   ```sql
+   WITH target_units AS (
+     SELECT offer_id, serial
+     FROM units
+     WHERE order_id = $1 AND status = 'reserved'
+     ORDER BY serial ASC
+     FOR UPDATE
+   )
+   UPDATE units u
+   SET status = 'available', order_id = NULL
+   FROM target_units t
+   WHERE u.offer_id = t.offer_id AND u.serial = t.serial
+   ```
+   Assert `rowCount === row.quantity`.
+4. `UPDATE offers SET reserved_count = reserved_count - $2, available_count = available_count + $2 WHERE id = $1 AND reserved_count >= $2` (assert `rowCount === 1`).
+5. Return `{ released: true, orderId: row.id, offerId: row.offer_id, from: 'reserved', to: targetStatus }`.
+
+### 4.2 `POST /api/offers/:id/reserve` (`preHandler: requireAuth`)
+- Validate `:id` (UUID), body (`ReserveOfferRequest`), and **required** `Idempotency-Key` header (`z.string().uuid()` — missing or non-UUID → `400 VALIDATION_FAILED`).
+- Read `const now = clock.now()` **once**.
+- Pre-tx read (no locks):
+  - Fetch offer metadata `SELECT id, stock_type, price_cents, total_stock, per_player_limit, opens_at, ends_at FROM offers WHERE id = $1`. If missing → `404 NOT_FOUND`.
+  - Validate request against `offer.stock_type`:
+    - If `pooled` and `body.serials !== undefined` → `400 VALIDATION_FAILED` (`'Serial selection is only supported for numbered offers'`).
+    - If `numbered` and `body.serials !== undefined`: check every serial `<= offer.total_stock` (else `400 VALIDATION_FAILED` `'Requested serial exceeds offer total stock'`).
+    - Compute `quantity = body.serials ? body.serials.length : body.quantity!`.
+    - Compute `amountCents = offer.price_cents * quantity` (guard `<= 2_147_483_647`, else `400 VALIDATION_FAILED`).
+  - Resolve `recipientId`:
+    - Default `req.user!.id`.
+    - If `body.recipientId` or `body.recipientUsername` provided: query `SELECT id FROM users WHERE id = $1` or `WHERE username = $1`; if not found → `400 VALIDATION_FAILED` (`'Recipient not found'`).
+- Inside `withTransaction(pool, ...)`:
+  - **Step 1 (lock `order` + idempotency):**
+    ```sql
+    INSERT INTO orders (
+      id, offer_id, buyer_id, recipient_id, quantity, serials,
+      amount_cents, status, expires_at, created_at, idempotency_key
+    )
+    VALUES ($1, $2, $3, $4, $5, NULL, $6, 'reserved', $7, $8, $9)
+    ON CONFLICT (buyer_id, idempotency_key) DO NOTHING
+    RETURNING id, offer_id, buyer_id, recipient_id, quantity, serials, amount_cents, status, created_at, expires_at
+    ```
+    where `expiresAt = new Date(now.getTime() + config.RESERVATION_TTL_SECONDS * 1000)`.
+    - If `0` rows returned (an earlier tx with `(buyer_id, idempotency_key)` committed):
+      - Fetch `SELECT id, offer_id, buyer_id, recipient_id, quantity, serials, amount_cents, status, created_at, expires_at FROM orders WHERE buyer_id = $1 AND idempotency_key = $2`.
+      - If `!existing`: throw `500 INTERNAL` (impossible unless deleted).
+      - Verify `existing.offer_id === offerId && existing.recipient_id === recipientId && existing.quantity === quantity` (and if `body.serials` was passed, check sorted equality with `existing.serials`); if mismatched → throw `409 CONFLICT` (`'Idempotency-Key already used with different reservation parameters'`).
+      - Return `{ statusCode: 200, order: existing }`!
+  - **Step 2 (window check after idempotency):**
+    - If `now < offer.opens_at || now >= offer.ends_at` → throw `409 NOT_LIVE` (`'Drop is not currently live'`).
+  - **Step 3 (lock `usage` — single-statement upsert charged to `recipientId`):**
+    ```sql
+    INSERT INTO player_offer_usage (offer_id, player_id, held, purchased)
+    SELECT $1, $2, $3, 0
+    FROM offers
+    WHERE id = $1 AND $3 <= per_player_limit
+    ON CONFLICT (offer_id, player_id) DO UPDATE
+      SET held = player_offer_usage.held + EXCLUDED.held
+      WHERE player_offer_usage.held + player_offer_usage.purchased + EXCLUDED.held
+            <= (SELECT per_player_limit FROM offers WHERE id = $1)
+    RETURNING held, purchased
+    ```
+    - If `0` rows returned → throw `409 LIMIT_EXCEEDED` (`'Per-player purchase limit exceeded'`).
+  - **Step 4 (lock `units` if `stock_type === 'numbered'`, ascending serial order):**
+    - Specific serials (`body.serials`):
+      - Sort ascending: `const sorted = [...body.serials].sort((a, b) => a - b)`.
+      - Lock in ascending order:
+        ```sql
+        SELECT serial
+        FROM units
+        WHERE offer_id = $1 AND serial = ANY($2::int[]) AND status = 'available'
+        ORDER BY serial ASC
+        FOR UPDATE
+        ```
+      - If `locked.rows.length !== sorted.length` → throw `409 SERIAL_TAKEN` (`'One or more requested serials are no longer available'`).
+      - Update: `UPDATE units SET status = 'reserved', order_id = $3 WHERE offer_id = $1 AND serial = ANY($2::int[]) AND status = 'available'` (assert `rowCount === sorted.length`).
+      - `allocatedSerials = sorted`.
+    - "Any available" (`body.serials === undefined`):
+      ```sql
+      SELECT serial
+      FROM units
+      WHERE offer_id = $1 AND status = 'available'
+      ORDER BY serial ASC
+      LIMIT $2
+      FOR UPDATE SKIP LOCKED
+      ```
+      - If `locked.rows.length < quantity` → throw `409 SOLD_OUT` (`'Not enough available units'`).
+      - `allocatedSerials = locked.rows.map((r) => r.serial)`.
+      - Update: `UPDATE units SET status = 'reserved', order_id = $3 WHERE offer_id = $1 AND serial = ANY($2::int[]) AND status = 'available'` (assert `rowCount === quantity`).
+    - Snapshot `allocatedSerials` onto our newly inserted `orders` row: `UPDATE orders SET serials = $2 WHERE id = $1` (safe: our tx already inserted and exclusively holds this uncommitted row, so lock order `order → usage → units → offer` is preserved).
+  - **Step 5 (lock `offer` — atomic conditional counter update):**
+    ```sql
+    UPDATE offers
+    SET available_count = available_count - $2,
+        reserved_count = reserved_count + $2
+    WHERE id = $1
+      AND available_count >= $2
+      AND opens_at <= $3
+      AND $3 < ends_at
+    RETURNING available_count, reserved_count, sold_count
+    ```
+    - If `0` rows returned:
+      - If `now < offer.opens_at || now >= offer.ends_at` → throw `409 NOT_LIVE`, else throw `409 SOLD_OUT` (`'Offer is sold out'`).
+- After commit:
+  - On `201`: log `{ event: 'order.reserved', orderId, offerId, from: null, to: 'reserved', quantity, serials: allocatedSerials }`.
+  - Return `201` (new) or `200` (idempotent replay) `ReserveOrderResponse`.
+
+### 4.3 `POST /api/orders/:id/checkout` (`preHandler: requireAuth`)
+- Validate `:id` (UUID). Read `const now = clock.now()` **once**.
+- **ZERO outbound HTTP calls.**
+- Inside `withTransaction(pool, ...)`:
+  1. Un-locked ownership pre-check: `SELECT id, buyer_id, amount_cents, status, expires_at FROM orders WHERE id = $1`. If missing or `order.buyer_id !== req.user!.id` → throw `404 NOT_FOUND`.
+  2. Respect global lock order `payment → order`:
+     - Try locking existing payment first: `SELECT id, status, amount_cents FROM payments WHERE order_id = $1 FOR UPDATE`.
+     - If a payment row exists:
+       - Lock order: `SELECT status, expires_at FROM orders WHERE id = $1 FOR UPDATE`.
+       - If `order.status === 'expired' || (order.status === 'reserved' && order.expires_at <= now)` → throw `409 EXPIRED` (`'Reservation has expired'`).
+       - If `order.status !== 'reserved' || payment.status !== 'pending'` → throw `409 CONFLICT` (`'Order cannot be checked out in its current state'`).
+       - Return `{ created: false, payment, expiresAt: order.expires_at }`.
+     - If no payment row existed yet:
+       - Lock order: `SELECT id, buyer_id, amount_cents, status, expires_at FROM orders WHERE id = $1 FOR UPDATE`.
+       - If `order.status === 'expired' || (order.status === 'reserved' && order.expires_at <= now)` → throw `409 EXPIRED` (`'Reservation has expired'`).
+       - If `order.status !== 'reserved'` → throw `409 CONFLICT` (`'Order cannot be checked out in its current state'`).
+       - Idempotent insert:
+         ```sql
+         INSERT INTO payments (id, order_id, amount_cents, status, created_at, updated_at)
+         VALUES ($1, $2, $3, 'pending', $4, $4)
+         ON CONFLICT (order_id) DO NOTHING
+         RETURNING id, status, amount_cents
+         ```
+       - If `1` row returned → `{ created: true, payment: inserted, expiresAt: order.expires_at }`.
+       - If `0` rows returned (concurrent checkout beat us): read existing payment `SELECT id, status, amount_cents FROM payments WHERE order_id = $1`; if `payment.status !== 'pending'` → throw `409 CONFLICT`; return `{ created: false, payment, expiresAt: order.expires_at }`.
+- After commit:
+  - Build `payUrl = signCheckoutPayUrl(config, { paymentId, orderId, amountCents, expiresAt, requestId: req.id })`.
+  - If `created`, log `{ event: 'payment.created', paymentId, orderId, from: null, to: 'pending', amountCents }`.
+  - Return `201` (if `created`) or `200` (replay) `CheckoutResponse`.
+
+---
+
+## 5. Sweeper (`apps/api/src/jobs/sweeper.ts`) & Auto-Refund Worker (`apps/api/src/jobs/refunds.ts`)
+
+### 5.1 `ReservationSweeper` (`apps/api/src/jobs/sweeper.ts`)
+- Constructor accepts `{ pool, clock, logger, intervalMs = 1000, batchSize = 200 }`.
+- Tracks `private timer: NodeJS.Timeout | null = null` and `private inFlight: Promise<SweepResult> | null = null`.
+- `runSweep(mode: 'scheduled' | 'forced'): Promise<SweepResult>`:
+  - Reads `const now = clock.now()` **once** at the start of the run.
+  - Queries due candidate IDs (`SELECT id FROM orders WHERE status = 'reserved' AND expires_at <= $1 ORDER BY expires_at ASC LIMIT $2`).
+  - For each `id`, runs a short `withTransaction(pool, ...)`:
+    - If `mode === 'scheduled'`: locks with `SELECT id FROM orders WHERE id = $1 AND status = 'reserved' AND expires_at <= $2 FOR UPDATE SKIP LOCKED`.
+    - If `mode === 'forced'`: locks with `SELECT id FROM orders WHERE id = $1 AND status = 'reserved' AND expires_at <= $2 FOR UPDATE` (**NO `SKIP LOCKED`**, so any briefly locked order is waited for, never skipped).
+    - If row locked, calls `releaseOrder(client, id, 'expired', now)`.
+    - After commit, if `released`, logs `{ event: 'order.expired', orderId, offerId, from: 'reserved', to: 'expired' }`.
+  - In `mode === 'forced'`, loops until a batch returns fewer than `batchSize` candidates (or 0 candidates) so >200 due reservations are all expired synchronously.
+- `tick()` (called by `setInterval`):
+  - Single-flight: if `this.inFlight !== null`, return immediately without overlapping.
+  - Sets `this.inFlight = this.runSweep('scheduled').finally(() => { this.inFlight = null; })`, catching & logging errors so the timer never crashes the process.
+- **`sweepNow(): Promise<SweepResult>`** (critical for F11 / Test #4):
+  - Must wait for ANY currently running `inFlight` sweep (scheduled or forced) to finish, and THEN start a brand-new `runSweep('forced')` that reads `clock.now()` **again** after the wait!
+  - Serialize concurrent `sweepNow()` callers cleanly via a promise tail or loop:
+    ```ts
+    while (this.inFlight) {
+      await this.inFlight.catch(() => {});
+    }
+    const freshRun = this.runSweep('forced');
+    this.inFlight = freshRun;
+    try {
+      return await freshRun;
+    } finally {
+      if (this.inFlight === freshRun) {
+        this.inFlight = null;
+      }
+    }
+    ```
+    (Make sure two simultaneous `sweepNow()` calls don't both exit the `while` loop on the same microtask before `this.inFlight` is assigned — because there is no `await` between exiting the `while` loop and `this.inFlight = freshRun`, JS single-threaded execution guarantees mutual exclusion across the `while` loop!)
+- `start()` sets `this.timer = setInterval(() => void this.tick(), intervalMs)` and calls `this.timer.unref()`.
+- `stop()` clears `this.timer` and awaits `this.inFlight` (if any).
+
+### 5.2 `RefundWorker` (`apps/api/src/jobs/refunds.ts`)
+- Define an injectable provider interface:
+  ```ts
+  export interface RefundProviderClient {
+    refundPayment(params: {
+      paymentId: string;
+      amountCents: number;
+      requestId: string;
+    }): Promise<{ refundRef: string }>;
+  }
+  ```
+- Implement `HttpRefundProviderClient` calling `POST ${config.PAYMENTS_INTERNAL_URL.replace(/\/$/, '')}/refunds` with headers `content-type: application/json`, `x-api-key: config.PROVIDER_API_KEY`, `idempotency-key: params.paymentId`, `x-request-id: params.requestId`, body `JSON.stringify({ paymentId, amountCents })`, `signal: AbortSignal.timeout(5000)`, parsing response with `ProviderRefundResponse`.
+- `RefundWorker`:
+  - Constructor accepts `{ pool, clock, provider, logger, intervalMs = 1000, batchSize = 50 }`.
+  - `processPendingOnce(): Promise<{ processed: number; refunded: number; failed: number }>`:
+    - **Step 1 (short DB read, released immediately):** `SELECT id, order_id, amount_cents FROM payments WHERE status = 'refund_pending' ORDER BY updated_at ASC LIMIT $1`.
+    - **Step 2 (NO DB connection held):** For each row, call `provider.refundPayment({ paymentId: row.id, amountCents: row.amount_cents, requestId: randomUUID() })`. On failure, log `warn` and continue to next row (remains `refund_pending` for retry).
+    - **Step 3 (short conditional `UPDATE` after HTTP succeeds):** Read `const now = clock.now()`, run:
+      ```sql
+      UPDATE payments
+      SET status = 'refunded', refund_ref = $2, updated_at = $3
+      WHERE id = $1 AND status = 'refund_pending'
+      RETURNING id, order_id
+      ```
+      If updated, log `{ event: 'payment.refunded', paymentId: row.id, orderId: row.order_id, from: 'refund_pending', to: 'refunded', refundRef }`.
+  - Single-flight `tick()`, `triggerSoon()` (schedules a non-blocking `setImmediate(() => void this.tick())` when enabled), `start()` (`setInterval` + `.unref()`), `stop()` (clear timer + await `inFlight`).
+
+---
+
+## 6. Payment Webhook Route (`apps/api/src/routes/webhooks.ts`)
+
+Register `POST /api/webhooks/payments` inside an encapsulated Fastify plugin (`app.register(async (scoped) => { ... })`) with a scoped raw-body JSON content-type parser (`parseAs: 'buffer'`) so exact raw bytes are preserved for HMAC verification without affecting other routes.
+
+Flow:
+1. Extract `x-signature` header and verify with `verifyWebhookSignature({ header, rawBody, secret: config.WEBHOOK_SECRET })` (uses real wall-clock `Date.now()`).
+   - If invalid → `req.log.warn({ event: 'webhook.signature_invalid', reason }, 'Rejected webhook with invalid signature')`, throw `new AppError(401, ErrorCode.UNAUTHORIZED, 'Invalid webhook signature')`. **Zero DB writes.**
+2. Parse body with `PaymentWebhookPayload`. Read `const now = clock.now()` **once**.
+3. Inside `withTransaction(pool, ...)`:
+   - Lock payment first (global lock order `payment → order → usage → units → offer`):
+     `SELECT id, order_id, amount_cents, status FROM payments WHERE id = $1 FOR UPDATE`.
+   - If no payment row found:
+     - Insert into `webhook_events (payment_id, provider_event_id, event_type, payload, received_at, result) VALUES (NULL, $1, $2, $3::jsonb, $4, 'unknown_payment')`.
+     - Return `{ result: 'unknown_payment' }`.
+   - Check amount match: if `payload.amountCents !== payment.amount_cents` → throw `new AppError(400, ErrorCode.VALIDATION_FAILED, 'Webhook amount mismatch')`.
+   - Check exact redelivery under the payment lock:
+     `SELECT 1 FROM webhook_events WHERE payment_id = $1 AND provider_event_id = $2 LIMIT 1`.
+     `const isExactDuplicate = dupRes.rows.length > 0`.
+   - Lock order (`SELECT id, offer_id, buyer_id, recipient_id, quantity, serials, status, expires_at FROM orders WHERE id = $1 FOR UPDATE`).
+   - `const orderConfirmable = order.status === 'reserved' && order.expires_at > now`.
+   - Call `const decision = nextPaymentState({ currentStatus: payment.status, eventType: payload.type, orderConfirmable, isExactDuplicate })`.
+   - Execute `decision.action`:
+     - **`'confirm_order'`**:
+       - `UPDATE payments SET status = 'succeeded', updated_at = $2 WHERE id = $1 AND status = 'pending'` (assert `rowCount === 1`).
+       - Generate `receiptId = 'rcpt_' + randomBytes(16).toString('base64url')`.
+       - Conditional `UPDATE orders SET status = 'confirmed', confirmed_at = $2, receipt_id = $3 WHERE id = $1 AND status = 'reserved' AND expires_at > $2` (assert `rowCount === 1`).
+       - `UPDATE player_offer_usage SET held = held - $3, purchased = purchased + $3 WHERE offer_id = $1 AND player_id = $2 AND held >= $3` (assert `rowCount === 1`).
+       - If `order.serials !== null`:
+         ```sql
+         WITH target_units AS (
+           SELECT offer_id, serial FROM units
+           WHERE order_id = $1 AND status = 'reserved'
+           ORDER BY serial ASC FOR UPDATE
+         )
+         UPDATE units u SET status = 'sold'
+         FROM target_units t
+         WHERE u.offer_id = t.offer_id AND u.serial = t.serial
+         ```
+         Assert `rowCount === order.quantity`.
+       - `UPDATE offers SET reserved_count = reserved_count - $2, sold_count = sold_count + $2 WHERE id = $1 AND reserved_count >= $2` (assert `rowCount === 1`).
+       - If `order.buyer_id !== order.recipient_id` (gift):
+         - `rawGiftToken = randomBytes(32).toString('base64url')`
+         - `tokenHash = createHash('sha256').update(rawGiftToken, 'utf8').digest()`
+         - `claimExpiresAt = new Date(now.getTime() + config.GIFT_CLAIM_TTL_HOURS * 3_600_000)`
+         - `INSERT INTO gift_claims (token_hash, order_id, expires_at) VALUES ($1, $2, $3)`
+         - Lookup recipient username `SELECT username FROM users WHERE id = $1` and return `giftLinkPostCommit = { orderId: order.id, recipientUsername, rawGiftToken }` (do NOT log inside tx!).
+     - **`'fail_and_release_order'`**:
+       - `UPDATE payments SET status = 'failed', updated_at = $2 WHERE id = $1 AND status = 'pending'` (assert `rowCount === 1`).
+       - Call `await releaseOrder(client, order.id, 'payment_failed', now)` (idempotent if order was already expired).
+     - **`'mark_refund_pending'`**:
+       - `UPDATE payments SET status = 'refund_pending', updated_at = $2 WHERE id = $1 AND status IN ('pending', 'failed')` (assert `rowCount === 1`).
+       - If `order.status === 'reserved' && order.expires_at <= now`, call `await releaseOrder(client, order.id, 'expired', now)` so units return to stock immediately while preserving lock order `payment → order → usage → units → offer`.
+     - **`'none'`**: no state mutation.
+   - Append to `webhook_events`:
+     ```sql
+     INSERT INTO webhook_events (payment_id, provider_event_id, event_type, payload, received_at, result)
+     VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+     ```
+4. **After commit (outside tx):**
+   - Log payment/order transitions (`{ orderId, paymentId, offerId, from, to, webhookResult }`).
+   - If `giftLinkPostCommit`:
+     ```ts
+     req.log.info(
+       {
+         event: 'gift.link_issued',
+         orderId: giftLinkPostCommit.orderId,
+         recipient: giftLinkPostCommit.recipientUsername,
+         claimUrl: `${config.PUBLIC_APP_URL.replace(/\/$/, '')}/gift/${giftLinkPostCommit.rawGiftToken}`,
+       },
+       'Gift claim link issued',
+     );
+     ```
+   - If `decision.action === 'mark_refund_pending'` and `refundWorker` is enabled/running, trigger `refundWorker.triggerSoon()`.
+   - Return `200` `{ received: true, result: decision.webhookResult }`.
+
+---
+
+## 7. Player Orders, Receipts & Gift Claim Routes (`apps/api/src/routes/orders.ts`)
+
+All routes below enforce `preHandler: requireAuth`.
+
+### 7.1 `GET /api/orders` (My purchases)
+- Read `const now = clock.now()` **once**.
+- Query:
+  ```sql
+  SELECT
+    o.id, o.offer_id, off.title AS offer_title, g.slug AS game_slug, g.name AS game_name,
+    off.stock_type, o.quantity, o.serials, o.amount_cents, o.status,
+    o.buyer_id, o.recipient_id,
+    buyer.username AS buyer_username, buyer.display_name AS buyer_display_name,
+    recip.username AS recipient_username, recip.display_name AS recipient_display_name,
+    o.receipt_id, o.created_at, o.expires_at, o.confirmed_at,
+    p.status AS payment_status,
+    gc.claimed_at AS gift_claimed_at, gc.expires_at AS gift_claim_expires_at
+  FROM orders o
+  JOIN offers off ON off.id = o.offer_id
+  JOIN games g ON g.id = off.game_id
+  JOIN users buyer ON buyer.id = o.buyer_id
+  JOIN users recip ON recip.id = o.recipient_id
+  LEFT JOIN payments p ON p.order_id = o.id
+  LEFT JOIN gift_claims gc ON gc.order_id = o.id
+  WHERE o.buyer_id = $1
+     OR (o.recipient_id = $1 AND o.status = 'confirmed')
+  ORDER BY o.created_at DESC, o.id DESC
+  ```
+- Viewer-shaped mapper (`mapOrderRowForViewer(row, viewerId, now)`):
+  - `isGift = row.buyer_id !== row.recipient_id`
+  - `viewerRole = !isGift ? 'self' : row.buyer_id === viewerId ? 'buyer' : 'recipient'`
+  - `counterparty`: `null` if `'self'`, recipient `{ username, displayName }` if `'buyer'`, buyer `{ username, displayName }` if `'recipient'`.
+  - `refundedLate = row.status !== 'confirmed' && (row.payment_status === 'refund_pending' || row.payment_status === 'refunded')`.
+  - **`receiptId`**: `row.recipient_id === viewerId && row.status === 'confirmed' ? row.receipt_id : null` (**NEVER** exposed to a gift buyer!).
+  - **`giftClaimStatus`**:
+    - If `!isGift || row.status !== 'confirmed' || !row.gift_claim_expires_at` → `null`
+    - Else if `row.gift_claimed_at !== null` → `'opened'`
+    - Else if `row.gift_claim_expires_at <= now` → `'link_expired'`
+    - Else → `'sent'`
+  - `giftClaimedAt` / `giftClaimExpiresAt`: ISO strings when `isGift && row.status === 'confirmed'`, else `null`.
+- Return `200` `MyOrdersResponse`.
+
+### 7.2 `GET /api/orders/:id`
+- Validate `:id` (UUID). Read `const now = clock.now()` **once**.
+- Fetch the same joined row for `o.id = $1`.
+- Authorization: allowed ONLY if `row && (row.buyer_id === req.user!.id || (row.recipient_id === req.user!.id && row.status === 'confirmed'))`. Otherwise throw `404 NOT_FOUND`.
+- Return `200` `OrderDetailResponse` using `mapOrderRowForViewer(row, req.user!.id, now)`.
+
+### 7.3 `GET /api/receipts/:id`
+- Validate `:id` (`z.string().min(1).max(128)`).
+- Fetch confirmed order by `o.receipt_id = $1 AND o.status = 'confirmed'` joined with `offers`, `games`, `buyer`, `recipient`.
+- Authorization: allowed ONLY if `row && (req.user!.role === UserRole.ADMIN || row.recipient_id === req.user!.id)`. Otherwise throw `404 NOT_FOUND` (gift buyer and other players get `404`, never `403`).
+- Return `200` `ReceiptDto` (`qrPayload: row.receipt_id`).
+
+### 7.4 `POST /api/gifts/claim`
+- Parse body with `ClaimGiftRequest`. Read `const now = clock.now()` **once**.
+- `tokenHash = createHash('sha256').update(body.token, 'utf8').digest()`.
+- Run ONE atomic conditional `UPDATE`:
+  ```sql
+  UPDATE gift_claims g
+  SET claimed_at = $2
+  FROM orders o
+  WHERE g.token_hash = $1
+    AND g.claimed_at IS NULL
+    AND g.expires_at > $2
+    AND o.id = g.order_id
+    AND o.status = 'confirmed'
+    AND o.recipient_id = $3
+  RETURNING o.id AS order_id, o.receipt_id, g.claimed_at
+  ```
+- If `0` rows returned:
+  - Follow-up read:
+    ```sql
+    SELECT g.claimed_at, o.recipient_id
+    FROM gift_claims g
+    JOIN orders o ON o.id = g.order_id
+    WHERE g.token_hash = $1
+    ```
+  - If row exists AND `row.recipient_id === req.user!.id` AND `row.claimed_at !== null` → throw `new AppError(409, ErrorCode.ALREADY_CLAIMED, 'Gift has already been claimed')`.
+  - Otherwise (unknown token, wrong user, expired link) → throw `new AppError(404, ErrorCode.GIFT_LINK_INVALID, 'Gift link is invalid or expired')`.
+- If `1` row returned:
+  - Log `{ event: 'gift.claimed', orderId, recipientId: req.user!.id }`.
+  - Fetch full `ReceiptDto` for `order_id` and return `200` `ClaimGiftResponse`.
+
+---
+
+## 8. Reconciliation Helper & Admin Endpoints
+
+### 8.1 `apps/api/src/services/invariants.ts`
+Export `computeOfferInvariants(pool: pg.Pool, offerId: string): Promise<OfferInvariantsResponse | null>`:
+- Open a single client and run inside `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` (remember proper `ROLLBACK`/`COMMIT` and `destroyClient` error handling on release!) so all queries read one consistent MVCC snapshot with zero locks taken:
+  1. `offers`: `total_stock`, `available_count`, `reserved_count`, `sold_count`, `stock_type`, `per_player_limit`. If missing, return `null`.
+  2. `orders`: `orders_reserved = COALESCE(SUM(quantity) FILTER (WHERE status = 'reserved'), 0)::int`, `orders_confirmed = COALESCE(SUM(quantity) FILTER (WHERE status = 'confirmed'), 0)::int`.
+  3. `player_offer_usage`: `usage_held = COALESCE(SUM(held), 0)::int`, `usage_purchased = COALESCE(SUM(purchased), 0)::int`, `limit_violations = COUNT(*) FILTER (WHERE held + purchased > $2)::int`.
+  4. If `stock_type === 'numbered'`, query `units` LEFT JOIN `orders`:
+     - `units_total`, `units_available`, `units_reserved`, `units_sold`
+     - `mismatched_unit_orders`: count of units where `(u.status = 'reserved' AND (o.id IS NULL OR o.status <> 'reserved')) OR (u.status = 'sold' AND (o.id IS NULL OR o.status <> 'confirmed'))`.
+- Populate `diffs: string[]` for any mismatch (`counter_sum`, `reserved vs orders`, `sold vs orders`, `reserved vs usage.held`, `sold vs usage.purchased`, `limit_violations`, and for numbered: `units_total`, `units_available`, `units_reserved`, `units_sold`, `mismatched_unit_orders`).
+- Return `OfferInvariantsResponse` (`ok: diffs.length === 0`).
+
+### 8.2 Extend `apps/api/src/routes/admin.ts`
+- Update `GET /api/admin/offers/:id/stock`: call `computeOfferInvariants(pool, offerId)` and include `reconcile: { ok: inv.ok, diffs: inv.diffs }` in `OfferStockResponse`.
+- Add `GET /api/admin/orders` (`preHandler: adminOnly`):
+  - Parse `req.query` with `AdminOrdersQuery`, read `const now = clock.now()` once.
+  - Parameterized filters (`offerId`, `status`, `paymentStatus`), `COUNT(*)` + paginated `SELECT` (`ORDER BY o.created_at DESC, o.id DESC LIMIT $l OFFSET $o`).
+  - Batch-fetch webhook events for all returned `payment_id`s in ONE second query (`SELECT id::text, payment_id, provider_event_id, event_type, received_at, result FROM webhook_events WHERE payment_id = ANY($1::uuid[]) ORDER BY received_at ASC, id ASC`) and group by `payment_id`.
+  - Return `200` `AdminOrdersResponse`.
+
+---
+
+## 9. Test Controls (`apps/api/src/routes/test-controls.ts`)
+
+Register in `server.ts` **ONLY** when `config.TEST_CONTROLS === true && clock instanceof ControllableClock`. When `TEST_CONTROLS=false`, none of these routes are mounted (requests return `404`).
+
+Auth `preHandler` on all `/__test/*` routes:
+- Read `req.headers['x-test-token']` (string).
+- Compare `createHash('sha256').update(provided).digest()` vs `createHash('sha256').update(config.TEST_CONTROL_TOKEN!).digest()` using `timingSafeEqual` (constant-time, no length oracle).
+- If missing or mismatch → throw `new AppError(401, ErrorCode.UNAUTHORIZED, 'Invalid test control token')`.
+
+Endpoints:
+1. `GET /__test/clock` → `200` `TestClockResponse`.
+2. `POST /__test/clock/advance` → parse `TestClockAdvanceRequest`:
+   - `clock.advance(body.ms)`
+   - `req.log.warn({ event: 'test.clock_advanced', advanceMs: body.ms, offsetMs: clock.offsetMs(), serverTime: clock.now().toISOString() }, 'Test clock advanced')`
+   - `const sweep = await sweeper.sweepNow()`
+   - Return `200` `TestClockAdvanceResponse` (`expiredCount: sweep.expiredCount`).
+3. `POST /__test/clock/reset`:
+   - `clock.reset()`
+   - `req.log.warn({ event: 'test.clock_reset', offsetMs: 0, serverTime: clock.now().toISOString() }, 'Test clock reset')`
+   - Return `200` `TestClockResponse` (`offsetMs: 0`).
+4. `POST /__test/players` → parse `TestCreatePlayersRequest`:
+   - Read `const now = clock.now()` once.
+   - Generate `count` unique ephemeral players (`id = randomUUID()`, unique `username = `${prefix}_${shortRun}_${i}``, `password_hash = '!ephemeral_test_user'` — skips scrypt!).
+   - Generate `count` raw 32-byte base64url session tokens + sha256 `token_hash` buffers (`expires_at = now + SESSION_TTL_HOURS`).
+   - Insert all users in ONE multi-row `INSERT INTO users ...` and all sessions in ONE multi-row `INSERT INTO sessions ...` inside `withTransaction(pool, ...)`.
+   - Return `201` `TestCreatePlayersResponse` with `cookie: `${SESSION_COOKIE_NAME}=${rawToken}``.
+5. `GET /__test/invariants/:offerId`:
+   - Validate `:offerId` (UUID), call `computeOfferInvariants(pool, offerId)`.
+   - If `null` → `404 NOT_FOUND`; else `200` `OfferInvariantsResponse`.
+
+---
+
+## 10. Tests to add (`apps/api/test/`)
+
+Follow existing test conventions (`fastify.inject`, isolated temp DB per integration test file dropped in `afterAll`, zero skipped tests when `DATABASE_URL` is set).
+
+### Unit tests (no DB required)
+1. **`payment-state-machine.test.ts`**:
+   - Exhaustively test every cell of `nextPaymentState` (all 5 `PayStatus` × 2 `WebhookEventType` × `orderConfirmable` × `isExactDuplicate`).
+2. **`signing.test.ts`**:
+   - `signCheckoutPayUrl` generates deterministic valid HMAC query params; tampering any param fails verification.
+   - `verifyWebhookSignature`: valid signature passes; tampered body fails; wrong secret fails; malformed header fails; wall-clock skew `> 300s` (past or future) fails; wall-clock skew `<= 300s` passes.
+3. **`sweeper.test.ts`**:
+   - Uses a `ControllableClock` + controlled fake `pg.Pool` to verify:
+     - Single-flight: overlapping `tick()` while one is in-flight does not start a second concurrent run.
+     - **`sweepNow()` (F11):** when a scheduled tick is in-flight with an older `now`, calling `clock.advance(...)` followed by `sweepNow()` waits for the in-flight tick AND starts a fresh run that reads the NEW `clock.now()` and uses `FOR UPDATE` (without `SKIP LOCKED`).
+4. **`refund-worker.test.ts`**:
+   - Uses mock `pg.Pool` + mock `RefundProviderClient`:
+     - Verifies provider HTTP call happens with **no checked-out pool client** (only `pool.query` before and after HTTP call).
+     - Successful refund marks payment `refunded` with `refund_ref`.
+     - Provider failure leaves payment `refund_pending` so a subsequent `processPendingOnce()` retries and succeeds.
+
+### Integration tests (against real migrated + seeded temp DB)
+5. **`inventory-reserve-checkout.int.test.ts`**:
+   - Pooled reserve: happy path (`201`, counters `available-q, reserved+q`, `usage.held=q`); oversell (`409 SOLD_OUT`); upcoming/ended drop (`409 NOT_LIVE`); missing/invalid `Idempotency-Key` (`400 VALIDATION_FAILED`).
+   - Idempotent reserve replay: two sequential and two **parallel** requests with the same `Idempotency-Key` return one `201` + one `200` with the **same `orderId`** and `held = 1`; reusing the same key on a different offer returns `409 CONFLICT`.
+   - Numbered reserve: specific serials (all-or-nothing — if 1 of 2 requested serials is taken, returns `409 SERIAL_TAKEN` and holds **zero** serials!); "any available" (`quantity: 2` picks lowest available serials); serial > `totalStock` → `400 VALIDATION_FAILED`.
+   - Parallel contention: 20 parallel requests from a **first-time** player (no existing `player_offer_usage` row) with distinct keys against `perPlayerLimit = 2` → exactly 2 × `201`, 18 × `409 LIMIT_EXCEEDED`, zero 5xx, invariants `ok: true`.
+   - Parallel same-serial contention: 15 parallel players reserving serial #3 → 1 × `201`, 14 × `409 SERIAL_TAKEN`, zero 5xx, invariants `ok: true`.
+   - Checkout: happy path (`201`, returns signed `payUrl`); double-click (sequential & parallel) returns `200` with same `paymentId` (never `500` / `23505`); unauthorized player gets `404 NOT_FOUND`; expired reservation (clock advanced past TTL, **even before sweeper runs!**) returns `409 EXPIRED`.
+
+6. **`webhooks-refunds.int.test.ts`**:
+   - Invalid / missing / tampered / stale-timestamp signature → `401 UNAUTHORIZED`, **0 rows** written to `webhook_events`, order/payment unchanged.
+   - Happy confirmation: `payment.succeeded` confirms order (`status='confirmed'`, `receipt_id` starts with `rcpt_`), moves `usage` `held→purchased`, moves `units` `reserved→sold`, moves `offers` `reserved→sold`, writes `webhook_events` `result='applied'`, invariants `ok: true`.
+   - Duplicate + parallel redelivery + late `payment.failed`: 3× `payment.succeeded` (2 parallel with same `eventId`, 1 more) + 1× `payment.failed` → exactly 1 confirmed order, webhook results `[applied, duplicate, duplicate, ignored_stale]`, stock unchanged.
+   - `payment.failed` on pending order → payment `failed`, order `payment_failed`, stock & `usage.held` immediately released; subsequent late `payment.succeeded` → payment `refund_pending`, `webhookResult = 'late_refund'`, order stays `payment_failed`, no units move.
+   - **Late payment after reservation expiry (D5):** player A reserves & checks out; clock advances past TTL; sweeper expires order and player B buys the unit; A's late `payment.succeeded` arrives → `200`, `result = 'late_refund'`, A's payment is `refund_pending`, A's order stays `expired`, B's order is untouched, invariants `ok: true`. Then running `refundWorker.processPendingOnce()` with a mock provider transitions A's payment to `refunded` with `refund_ref`.
+   - Unknown `paymentId` → `200`, `result = 'unknown_payment'`, logged in `webhook_events` with `payment_id = NULL`.
+
+7. **`orders-gifts-admin-testcontrols.int.test.ts`**:
+   - **Gift end-to-end + F1/F2/F3 verification:**
+     - `player1` reserves a gift for `player2` (counts toward `player2`'s limit, NOT `player1`'s!).
+     - Before confirmation: `GET /api/orders` for `player1` includes the reserved gift (`viewerRole: 'buyer'`, `receiptId: null`); `GET /api/orders` and `GET /api/orders/:id` for `player2` **do NOT expose** the unconfirmed gift (`404` on `:id`).
+     - Confirm via signed webhook: capture `loggerStream` and assert `gift.link_issued` log line contains `orderId`, `recipient: 'player2'`, and `claimUrl` with `/gift/<token>`.
+     - After confirmation: `player1` sees `viewerRole: 'buyer'`, `giftClaimStatus: 'sent'`, **`receiptId: null`**; `player2` sees `viewerRole: 'recipient'`, **`receiptId` populated**, `giftClaimStatus: 'sent'`.
+     - `GET /api/receipts/:id`: `player2` → `200`, `admin` → `200`, `player1` (gift buyer!) → `404`, `player3` → `404`.
+     - **Wrong-user claim does NOT consume token (F2):** `player3` calls `POST /api/gifts/claim { token }` → `404 GIFT_LINK_INVALID`; then `player2` calls `POST /api/gifts/claim { token }` → `200` with `ReceiptDto`; then `player2` calls it again → `409 ALREADY_CLAIMED`; `player3` calling again still gets `404 GIFT_LINK_INVALID`. `player1` now sees `giftClaimStatus: 'opened'`.
+     - **Expired unclaimed gift link (#7):** confirm a second gift, advance clock past `GIFT_CLAIM_TTL_HOURS`, verify `player2` claiming gets `404 GIFT_LINK_INVALID`, `player1` sees `giftClaimStatus: 'link_expired'`, and ownership/stock/`player2`'s usage limit are unchanged.
+     - **Late-refunded gift (F1):** `player1` reserves gift for `player2`, checks out, expires via clock advance, late `payment.succeeded` arrives → `player1` sees `refundedLate: true` in `GET /api/orders`; `player2` still sees nothing (`404` on `:id`) and `player2`'s limit is `0`.
+   - **Admin orders & reconcile:**
+     - `GET /api/admin/offers/:id/stock` returns `reconcile: { ok: true, diffs: [] }`.
+     - `GET /api/admin/orders` returns orders with `payment` + full `webhookEvents` history and supports `offerId`/`status`/`paymentStatus` filters; non-admin gets `403`.
+   - **Test controls:**
+     - When `TEST_CONTROLS=false`, `/__test/clock` returns `404`.
+     - When `TEST_CONTROLS=true`, missing/wrong `X-Test-Token` returns `401`.
+     - `GET /__test/clock`, `POST /__test/clock/advance` (advances clock + synchronously sweeps expired reservation + logs `WARN`), `POST /__test/clock/reset` (resets offset to `0` + logs `WARN`), `POST /__test/players` (creates N players with working session cookies), `GET /__test/invariants/:offerId` (`ok: true`, `diffs: []`).
+
+Update existing test fixtures (`makeConfig` in the 8 test files + `admin-offers.int.test.ts` if it strictly checks `OfferStockResponse` keys) so every existing test passes with zero skipped tests.
+
+---
+
+## 11. Verification (run all of it, report actual output)
+
+```bash
+# Static checks & build
+pnpm typecheck
+pnpm format:check
+pnpm build
+
+# Ensure local .env has PAYMENTS_PUBLIC_URL and PAYMENTS_INTERNAL_URL (update or re-bootstrap if needed)
+grep -E 'PAYMENTS_(PUBLIC|INTERNAL)_URL' .env
+
+# Bring up stack with updated image
+docker compose up --build -d --wait
+
+# Quick live smoke checks against http://localhost:8080
+curl -fsS http://localhost:8080/api/health
+# Verify /__test/clock requires X-Test-Token
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/__test/clock          # 401
+source .env && curl -fsS -H "X-Test-Token: $TEST_CONTROL_TOKEN" http://localhost:8080/__test/clock
+
+# Proof smoke test + full unit & DB integration suite
+docker compose --profile test run --rm proof-tests
+set -a && source .env && set +a && pnpm test
+
+# Hygiene
+git status --porcelain
+docker compose down
+```
+
+**Acceptance criteria:**
+- Every command above passes with zero errors and zero skipped tests.
+- `pnpm typecheck && pnpm test && pnpm format:check` all pass cleanly.
+- No files outside Step 4 scope (`apps/payments-mock`, `apps/web`) were modified.
+- Preserve existing entries in `AI_LOG.md` and append this Step 4 prompt verbatim at the end.
+
+---
+
+## 12. Commits (in this order, conventional messages, no squash, no push)
+
+1. `feat(shared): add step 4 reservation, payment, webhook, gift, admin and test control schemas`
+2. `feat(api): add payment URL config and Step 3 error/boot hardening`
+3. `feat(api): add webhook/checkout HMAC signing and pure payment state machine`
+4. `feat(api): add inventory reservation, release transition and idempotent checkout`
+5. `feat(api): add reservation sweeper with sweepNow and background refund worker`
+6. `feat(api): add payment webhook endpoint with confirmation, late refund and gift issuance`
+7. `feat(api): add viewer-shaped orders, receipts and atomic gift claim endpoints`
+8. `feat(api): add offer invariant reconciliation, admin orders and /__test controls`
+9. `test(api): add unit and integration tests for inventory, webhooks, gifts, admin and test controls`
+10. `docs: append step 4 prompt to AI_LOG.md`
+
+---
+
+## 13. Explicitly out of scope (do not implement)
+
+Mock payment provider routes (`apps/payments-mock` pay page, `/simulate`, `/refunds` — Step 5), the 4 black-box proof tests (`tests/proof/01..04`) and custom reporter / `scripts/verify.sh` / verify skills (Step 6), React web UI & back-office pages (`apps/web` — Steps 7–8), `DECISIONS.md` (Step 9).
+
+---
+
+## 14. Final report format
+
+1. **Files created / modified**, grouped by area.
+2. **Commands run**, each with pass/fail and relevant output.
+3. **Deviations** from this prompt, each with the reason.
+4. **Open issues / risks** for Step 5 (`payments-mock`) and Step 6 (proof tests).
+
+Afret implementation use /test-audit 
+````
