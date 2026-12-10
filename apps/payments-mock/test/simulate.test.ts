@@ -225,6 +225,12 @@ describe('payments-mock /simulate and /deliveries', () => {
       if (call === 2) {
         return new Response('Bad Gateway', { status: 502 });
       }
+      if (call === 3) {
+        return new Response('null', {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       throw new Error('connect ECONNREFUSED');
     };
 
@@ -242,6 +248,7 @@ describe('payments-mock /simulate and /deliveries', () => {
           script: [
             { type: 'payment.succeeded', tamperSignature: true },
             { type: 'payment.succeeded' },
+            { type: 'payment.succeeded' },
             { type: 'payment.failed' },
           ],
         },
@@ -258,9 +265,85 @@ describe('payments-mock /simulate and /deliveries', () => {
       assert.equal(body.deliveries[1]!.apiResult, null);
       assert.equal(body.deliveries[1]!.error, null);
 
-      assert.equal(body.deliveries[2]!.httpStatus, null);
+      assert.equal(body.deliveries[2]!.httpStatus, 200);
       assert.equal(body.deliveries[2]!.apiResult, null);
-      assert.match(body.deliveries[2]!.error ?? '', /ECONNREFUSED/);
+      assert.equal(body.deliveries[2]!.error, null);
+
+      assert.equal(body.deliveries[3]!.httpStatus, null);
+      assert.equal(body.deliveries[3]!.apiResult, null);
+      assert.match(body.deliveries[3]!.error ?? '', /ECONNREFUSED/);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('delivers mode=async script in background when open and isolates deliveries per paymentId', async () => {
+    let resolveDone!: () => void;
+    const delivered = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const observedReqIds: string[] = [];
+
+    const fetchFn: typeof fetch = async (_input, init) => {
+      observedReqIds.push(new Headers(init?.headers).get('x-request-id') ?? '');
+      queueMicrotask(() => resolveDone());
+      return new Response(JSON.stringify({ received: true, result: 'applied' }), { status: 200 });
+    };
+
+    const app = buildServer(config, { fetchFn });
+    try {
+      const paymentA = randomUUID();
+      const paymentB = randomUUID();
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/simulate',
+        headers: {
+          'x-api-key': config.PROVIDER_API_KEY,
+          'x-request-id': 'not-a-uuid',
+        },
+        payload: {
+          paymentId: paymentA,
+          amountCents: 1500,
+          mode: 'async',
+          script: [{ type: 'payment.succeeded', delayMs: 25 }],
+        },
+      });
+      assert.equal(res.statusCode, 202);
+      const generatedReqId = String(res.headers['x-request-id']);
+      assert.match(
+        generatedReqId,
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
+
+      await delivered;
+      let deliveriesA: MockDeliveriesResponse['deliveries'] = [];
+      for (let i = 0; i < 50; i += 1) {
+        const dRes = await app.inject({
+          method: 'GET',
+          url: `/deliveries/${paymentA}`,
+          headers: { 'x-api-key': config.PROVIDER_API_KEY },
+        });
+        const body = MockDeliveriesResponse.parse(dRes.json());
+        if (body.deliveries.length === 1) {
+          deliveriesA = body.deliveries;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      assert.equal(deliveriesA.length, 1);
+      assert.equal(deliveriesA[0]!.requestId, generatedReqId);
+      assert.equal(observedReqIds[0], generatedReqId);
+
+      // Deliveries for an unrelated paymentId must remain empty.
+      const otherRes = await app.inject({
+        method: 'GET',
+        url: `/deliveries/${paymentB}`,
+        headers: { 'x-api-key': config.PROVIDER_API_KEY },
+      });
+      assert.equal(otherRes.statusCode, 200);
+      assert.deepEqual(MockDeliveriesResponse.parse(otherRes.json()).deliveries, []);
     } finally {
       await app.close();
     }

@@ -43,6 +43,18 @@ describe('payments-mock POST /refunds', () => {
       });
       assert.equal(wrongRes.statusCode, 401);
       assert.equal(ErrorBody.parse(wrongRes.json()).code, ErrorCode.UNAUTHORIZED);
+
+      const arrayKeyRes = await app.inject({
+        method: 'POST',
+        url: '/refunds',
+        headers: {
+          'x-api-key': [config.PROVIDER_API_KEY, config.PROVIDER_API_KEY],
+          'idempotency-key': randomUUID(),
+        },
+        payload: { paymentId: randomUUID(), amountCents: 1000 },
+      });
+      assert.equal(arrayKeyRes.statusCode, 401);
+      assert.equal(ErrorBody.parse(arrayKeyRes.json()).code, ErrorCode.UNAUTHORIZED);
     } finally {
       await app.close();
     }
@@ -149,6 +161,32 @@ describe('payments-mock POST /refunds', () => {
       });
       assert.equal(diffPayment.statusCode, 409);
       assert.equal(ErrorBody.parse(diffPayment.json()).code, ErrorCode.CONFLICT);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('handles concurrent duplicate POST /refunds with exactly one 201 and identical refundRef', async () => {
+    const app = buildServer(config);
+    try {
+      const idemKey = randomUUID();
+      const paymentId = randomUUID();
+      const responses = await Promise.all(
+        Array.from({ length: 5 }, () =>
+          app.inject({
+            method: 'POST',
+            url: '/refunds',
+            headers: { 'x-api-key': config.PROVIDER_API_KEY, 'idempotency-key': idemKey },
+            payload: { paymentId, amountCents: 4200 },
+          }),
+        ),
+      );
+
+      const statuses = responses.map((r) => r.statusCode).sort((a, b) => a - b);
+      assert.deepEqual(statuses, [200, 200, 200, 200, 201]);
+
+      const refs = new Set(responses.map((r) => ProviderRefundResponse.parse(r.json()).refundRef));
+      assert.equal(refs.size, 1);
     } finally {
       await app.close();
     }

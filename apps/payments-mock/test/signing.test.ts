@@ -76,6 +76,26 @@ describe('payments-mock signing helpers', () => {
       false,
       'wrong secret must fail',
     );
+    assert.equal(
+      verifyCheckoutPayParams(SECRET, { ...valid, sig: valid.sig.slice(0, 63) }),
+      false,
+      'short sig must fail',
+    );
+    assert.equal(
+      verifyCheckoutPayParams(SECRET, { ...valid, sig: `${valid.sig}0` }),
+      false,
+      'long sig must fail',
+    );
+    assert.equal(
+      verifyCheckoutPayParams(SECRET, { ...valid, sig: valid.sig.toUpperCase() }),
+      true,
+      'uppercase hex sig should verify',
+    );
+    assert.equal(
+      verifyCheckoutPayParams(SECRET, { ...valid, returnUrl: 'not-a-valid-url' }),
+      false,
+      'malformed returnUrl must fail',
+    );
   });
 
   it('rejects non-http(s) returnUrl even when signed with the secret', () => {
@@ -108,6 +128,20 @@ describe('payments-mock signing helpers', () => {
     const tampered = signWebhookHeader(SECRET, rawBody, timestampSec, { tamper: true });
     assert.match(tampered, /^t=1765400000,v1=[0-9a-f]{64}$/);
     assert.notEqual(tampered, header);
+
+    // Deterministic check of both tamper branches (first hex char '0' -> '1' and non-'0' -> '0').
+    let tsZero = timestampSec;
+    while (
+      !signWebhookHeader(SECRET, rawBody, tsZero).includes(',v1=0') &&
+      tsZero < timestampSec + 1000
+    ) {
+      tsZero += 1;
+    }
+    const cleanZero = signWebhookHeader(SECRET, rawBody, tsZero);
+    assert.ok(cleanZero.includes(',v1=0'), 'expected deterministic fixture with leading 0 digest');
+    const tamperedZero = signWebhookHeader(SECRET, rawBody, tsZero, { tamper: true });
+    assert.ok(tamperedZero.includes(',v1=1'));
+    assert.notEqual(tamperedZero, cleanZero);
   });
 
   it('verifies API keys in constant time and rejects empty, shorter, longer, and mismatched keys', () => {

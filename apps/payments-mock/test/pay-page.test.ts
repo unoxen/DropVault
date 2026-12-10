@@ -85,10 +85,51 @@ describe('payments-mock /pay and /pay/action', () => {
       assert.ok(html.includes('value="stay_succeed"'));
       assert.ok(html.includes('value="stay_fail"'));
       assert.ok(html.includes('value="stay_tampered"'));
+      assert.ok(html.includes('Return to DropVault without paying'));
+      assert.ok(
+        html.includes(
+          'href="http://localhost:8080/orders/123?tag=&quot;a&quot;&amp;x=&lt;script&gt;"',
+        ),
+      );
       assert.ok(html.includes('Webhook Delivery Log'));
       // Verify HTML escaping on returnUrl prevents unescaped <script> injection.
       assert.ok(!html.includes('<script>'));
       assert.ok(html.includes('&lt;script&gt;'));
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('HTML-escapes delivery log eventId and error strings on GET /pay', async () => {
+    const fetchFn: typeof fetch = async () => {
+      throw new Error('<img src=x onerror=alert(1)>');
+    };
+
+    const app = buildServer(config, { fetchFn });
+    try {
+      const q = makePayQuery();
+      const simRes = await app.inject({
+        method: 'POST',
+        url: '/simulate',
+        headers: { 'x-api-key': config.PROVIDER_API_KEY },
+        payload: {
+          paymentId: q.paymentId,
+          amountCents: q.amountCents,
+          mode: 'sync',
+          script: [{ type: 'payment.succeeded', eventId: '<svg onload=alert(2)>' }],
+        },
+      });
+      assert.equal(simRes.statusCode, 200);
+
+      const pageRes = await app.inject({
+        method: 'GET',
+        url: `/pay?${toQueryString(q)}`,
+      });
+      assert.equal(pageRes.statusCode, 200);
+      assert.ok(!pageRes.body.includes('<svg'));
+      assert.ok(!pageRes.body.includes('<img'));
+      assert.ok(pageRes.body.includes('&lt;svg onload=alert(2)&gt;'));
+      assert.ok(pageRes.body.includes('&lt;img src=x onerror=alert(1)&gt;'));
     } finally {
       await app.close();
     }
@@ -283,14 +324,62 @@ describe('payments-mock /pay and /pay/action', () => {
     }
   });
 
-  it('runs chaos script (5 deliveries) and renders them on PRG redirect back to /pay', async () => {
+  it('cancels default 3000ms slow timer cleanly on app.close() without sending webhook', async () => {
+    let calls = 0;
+    const fetchFn: typeof fetch = async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ received: true, result: 'applied' }), { status: 200 });
+    };
+
+    const app = buildServer(config, { fetchFn });
+    const q = makePayQuery();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/pay/action',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: toQueryString({ ...q, action: 'slow' }),
+    });
+
+    assert.equal(res.statusCode, 303);
+    assert.equal(res.headers.location, q.returnUrl);
+    assert.equal(calls, 0);
+
+    const start = performance.now();
+    await app.close();
+    const elapsed = performance.now() - start;
+    assert.ok(elapsed < 500, `expected immediate close, took ${elapsed}ms`);
+    assert.equal(calls, 0);
+  });
+
+  it('runs chaos script (5 deliveries, first 2 concurrent) and renders them on PRG redirect back to /pay', async () => {
     const seen: Array<{ eventId: string; type: string; validSig: boolean }> = [];
+    const trace: string[] = [];
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    let releaseFirstTwo!: () => void;
+    const firstTwoArrived = new Promise<void>((resolve) => {
+      releaseFirstTwo = resolve;
+    });
+
     const fetchFn: typeof fetch = async (_input, init) => {
       const sig = new Headers(init?.headers).get('x-signature') ?? '';
       const rawBody = String(init?.body ?? '');
       const payload = PaymentWebhookPayload.parse(JSON.parse(rawBody));
       const validSig = verifySig(sig, rawBody);
+      const stepIndex = seen.length;
       seen.push({ eventId: payload.eventId, type: payload.type, validSig });
+
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      trace.push(`start:${stepIndex}`);
+      if (stepIndex < 2) {
+        if (inFlight === 2) {
+          releaseFirstTwo();
+        }
+        await firstTwoArrived;
+      }
+      inFlight -= 1;
+      trace.push(`end:${stepIndex}`);
 
       if (!validSig) {
         return new Response(
@@ -298,8 +387,7 @@ describe('payments-mock /pay and /pay/action', () => {
           { status: 401 },
         );
       }
-      const idx = seen.length;
-      const result = idx === 1 ? 'applied' : idx <= 3 ? 'duplicate' : 'ignored_stale';
+      const result = stepIndex === 0 ? 'applied' : stepIndex <= 2 ? 'duplicate' : 'ignored_stale';
       return new Response(JSON.stringify({ received: true, result }), { status: 200 });
     };
 
@@ -318,6 +406,10 @@ describe('payments-mock /pay and /pay/action', () => {
       assert.ok(location.startsWith('/pay?'));
 
       assert.equal(seen.length, 5);
+      assert.equal(maxConcurrent, 2, 'first two chaos deliveries must overlap concurrently');
+      const thirdStart = trace.indexOf('start:2');
+      assert.ok(thirdStart > trace.indexOf('end:0'));
+      assert.ok(thirdStart > trace.indexOf('end:1'));
       // First 3 share the same chaos dup eventId.
       assert.equal(seen[0]!.eventId, seen[1]!.eventId);
       assert.equal(seen[1]!.eventId, seen[2]!.eventId);
