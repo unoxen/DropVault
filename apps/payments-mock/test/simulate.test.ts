@@ -385,11 +385,16 @@ describe('payments-mock /simulate and /deliveries', () => {
 
   it('runs adjacent distinct parallelGroups and non-consecutive same parallelGroups sequentially', async () => {
     const events: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
     const fetchFn: typeof fetch = async (_input, init) => {
       const body = PaymentWebhookPayload.parse(JSON.parse(String(init?.body ?? '')));
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
       events.push(`start:${body.eventId}`);
-      await new Promise((r) => setTimeout(r, 10));
+      await new Promise((r) => setImmediate(r));
       events.push(`end:${body.eventId}`);
+      inFlight -= 1;
       return new Response(JSON.stringify({ received: true, result: 'applied' }), { status: 200 });
     };
 
@@ -411,7 +416,26 @@ describe('payments-mock /simulate and /deliveries', () => {
         },
       });
       assert.equal(res.statusCode, 200);
+      assert.equal(maxInFlight, 1);
       assert.deepEqual(events, ['start:e1', 'end:e1', 'start:e2', 'end:e2', 'start:e3', 'end:e3']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('masks unexpected errors as 500 INTERNAL ErrorBody without leaking details', async () => {
+    const app = buildServer(config);
+    app.get('/boom-probe', async () => {
+      throw new Error('sensitive internal failure detail');
+    });
+    try {
+      const res = await app.inject({ method: 'GET', url: '/boom-probe' });
+      assert.equal(res.statusCode, 500);
+      assert.equal(res.headers['cache-control'], 'no-store');
+      const body = ErrorBody.parse(res.json());
+      assert.equal(body.code, ErrorCode.INTERNAL);
+      assert.equal(body.requestId, res.headers['x-request-id']);
+      assert.ok(!body.message.includes('sensitive internal failure detail'));
     } finally {
       await app.close();
     }

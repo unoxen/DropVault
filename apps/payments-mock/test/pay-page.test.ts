@@ -194,7 +194,7 @@ describe('payments-mock /pay and /pay/action', () => {
     }
   });
 
-  it('propagates generated UUID x-request-id when pay link omits requestId', async () => {
+  it('propagates generated UUID x-request-id and keeps PRG self-redirect valid when pay link omits requestId', async () => {
     const sentRequestIds: string[] = [];
     const fetchFn: typeof fetch = async (_input, init) => {
       sentRequestIds.push(new Headers(init?.headers).get('x-request-id') ?? '');
@@ -204,18 +204,32 @@ describe('payments-mock /pay and /pay/action', () => {
     const app = buildServer(config, { fetchFn });
     try {
       const { requestId: _omitted, ...withoutReqId } = makePayQuery();
-      const res = await app.inject({
+      const pageRes = await app.inject({
+        method: 'GET',
+        url: `/pay?${toQueryString(withoutReqId)}`,
+      });
+      assert.equal(pageRes.statusCode, 200);
+      assert.ok(!pageRes.body.includes('name="requestId"'));
+
+      const stayRes = await app.inject({
         method: 'POST',
         url: '/pay/action',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
-        payload: toQueryString({ ...withoutReqId, action: 'succeed' }),
+        payload: toQueryString({ ...withoutReqId, action: 'stay_succeed' }),
       });
-      assert.equal(res.statusCode, 303);
+      assert.equal(stayRes.statusCode, 303);
+      const location = String(stayRes.headers.location);
+      assert.ok(location.startsWith('/pay?'));
+      assert.ok(!location.includes('requestId='));
+
+      const followUp = await app.inject({ method: 'GET', url: location });
+      assert.equal(followUp.statusCode, 200);
       assert.equal(sentRequestIds.length, 1);
       assert.match(
         sentRequestIds[0]!,
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
       );
+      assert.ok(followUp.body.includes(sentRequestIds[0]!));
     } finally {
       await app.close();
     }
