@@ -66,7 +66,7 @@ export function OrderDetailPage() {
         <Anchor component={Link} to="/orders" c="gold.3" size="sm">
           ← Back to My Purchases
         </Anchor>
-        <DvAlert error={orderQuery.error} title="Order not found" />
+        <DvAlert error={orderQuery.error} title="Unable to load order" />
       </Stack>
     );
   }

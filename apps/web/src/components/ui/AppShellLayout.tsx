@@ -22,8 +22,12 @@ export function AppShellLayout({ children }: AppShellLayoutProps) {
   const isAdminActive = location.pathname.startsWith('/admin');
 
   const handleLogout = async () => {
-    await logoutMutation.mutateAsync();
-    navigate('/');
+    try {
+      await logoutMutation.mutateAsync();
+      navigate('/');
+    } catch {
+      // Logout failed; session query remains intact
+    }
   };
 
   return (
