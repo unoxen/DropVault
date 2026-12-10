@@ -1,10 +1,16 @@
 import { StockType, type OfferInvariantsResponse } from '@dropvault/shared';
 import type pg from 'pg';
 
-export async function computeOfferInvariants(
+export interface OfferStockSnapshot {
+  invariants: OfferInvariantsResponse;
+  opensAt: Date;
+  endsAt: Date;
+}
+
+export async function computeOfferStockSnapshot(
   pool: pg.Pool,
   offerId: string,
-): Promise<OfferInvariantsResponse | null> {
+): Promise<OfferStockSnapshot | null> {
   const client = await pool.connect();
   let destroyClient = false;
 
@@ -19,8 +25,11 @@ export async function computeOfferInvariants(
       reserved_count: number;
       sold_count: number;
       per_player_limit: number;
+      opens_at: Date;
+      ends_at: Date;
     }>(
-      `SELECT id, stock_type, total_stock, available_count, reserved_count, sold_count, per_player_limit
+      `SELECT id, stock_type, total_stock, available_count, reserved_count, sold_count,
+              per_player_limit, opens_at, ends_at
        FROM offers
        WHERE id = $1`,
       [offerId],
@@ -154,28 +163,32 @@ export async function computeOfferInvariants(
     }
 
     return {
-      ok: diffs.length === 0,
-      offerId: offer.id,
-      stockType: offer.stock_type,
-      counters: {
-        total: offer.total_stock,
-        available: offer.available_count,
-        reserved: offer.reserved_count,
-        sold: offer.sold_count,
+      invariants: {
+        ok: diffs.length === 0,
+        offerId: offer.id,
+        stockType: offer.stock_type,
+        counters: {
+          total: offer.total_stock,
+          available: offer.available_count,
+          reserved: offer.reserved_count,
+          sold: offer.sold_count,
+        },
+        recomputed: {
+          ordersReserved: orders.orders_reserved,
+          ordersConfirmed: orders.orders_confirmed,
+          usageHeld: usage.usage_held,
+          usagePurchased: usage.usage_purchased,
+          limitViolations: usage.limit_violations,
+          unitsTotal,
+          unitsAvailable,
+          unitsReserved,
+          unitsSold,
+          mismatchedUnitOrders,
+        },
+        diffs,
       },
-      recomputed: {
-        ordersReserved: orders.orders_reserved,
-        ordersConfirmed: orders.orders_confirmed,
-        usageHeld: usage.usage_held,
-        usagePurchased: usage.usage_purchased,
-        limitViolations: usage.limit_violations,
-        unitsTotal,
-        unitsAvailable,
-        unitsReserved,
-        unitsSold,
-        mismatchedUnitOrders,
-      },
-      diffs,
+      opensAt: offer.opens_at,
+      endsAt: offer.ends_at,
     };
   } catch (err) {
     try {
@@ -187,4 +200,12 @@ export async function computeOfferInvariants(
   } finally {
     client.release(destroyClient);
   }
+}
+
+export async function computeOfferInvariants(
+  pool: pg.Pool,
+  offerId: string,
+): Promise<OfferInvariantsResponse | null> {
+  const snapshot = await computeOfferStockSnapshot(pool, offerId);
+  return snapshot?.invariants ?? null;
 }

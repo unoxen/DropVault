@@ -72,9 +72,6 @@ async function main(): Promise<void> {
   const version = await readVersion();
   const migrationsDir = path.resolve(import.meta.dirname, '../../../db/migrations');
   const { app, pool } = await bootstrapApp({ config, version, migrationsDir });
-  const workers = getServerWorkers(app);
-  workers?.sweeper.start();
-  workers?.refundWorker.start();
 
   let closing = false;
   const shutdown = async (signal: string) => {
@@ -99,6 +96,10 @@ async function main(): Promise<void> {
   });
 
   await app.listen({ host: '0.0.0.0', port: config.PORT });
+
+  const workers = getServerWorkers(app);
+  workers?.sweeper.start();
+  workers?.refundWorker.start();
 }
 
 const isEntrypoint =

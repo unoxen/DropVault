@@ -21,7 +21,7 @@ import { requireRole } from '../auth/middleware.js';
 import type { Clock } from '../clock.js';
 import { withTransaction } from '../db/pool.js';
 import { AppError } from '../http/errors.js';
-import { computeOfferInvariants } from '../services/invariants.js';
+import { computeOfferStockSnapshot } from '../services/invariants.js';
 import { deriveDropState, mapOfferRowToSummary, type OfferRow } from './catalog.js';
 
 const UuidParamSchema = z.string().uuid();
@@ -115,44 +115,26 @@ export function registerAdminRoutes(
       const offerId = UuidParamSchema.parse(req.params.id);
       const now = clock.now();
 
-      const res = await pool.query<{
-        id: string;
-        stock_type: StockType;
-        total_stock: number;
-        available_count: number;
-        reserved_count: number;
-        sold_count: number;
-        opens_at: Date;
-        ends_at: Date;
-      }>(
-        `SELECT id, stock_type, total_stock, available_count, reserved_count, sold_count, opens_at, ends_at
-         FROM offers
-         WHERE id = $1`,
-        [offerId],
-      );
-
-      const row = res.rows[0];
-      if (!row) {
+      const snapshot = await computeOfferStockSnapshot(pool, offerId);
+      if (!snapshot) {
         throw new AppError(404, ErrorCode.NOT_FOUND, 'Offer not found');
       }
 
-      const invariants = await computeOfferInvariants(pool, offerId);
-      if (!invariants) {
-        throw new AppError(404, ErrorCode.NOT_FOUND, 'Offer not found');
-      }
+      const { invariants, opensAt, endsAt } = snapshot;
+      const { counters } = invariants;
 
       const payload: OfferStockResponse = {
-        offerId: row.id,
-        stockType: row.stock_type,
-        total: row.total_stock,
-        available: row.available_count,
-        reserved: row.reserved_count,
-        sold: row.sold_count,
+        offerId: invariants.offerId,
+        stockType: invariants.stockType,
+        total: counters.total,
+        available: counters.available,
+        reserved: counters.reserved,
+        sold: counters.sold,
         dropState: deriveDropState(
           {
-            opensAt: row.opens_at,
-            endsAt: row.ends_at,
-            availableCount: row.available_count,
+            opensAt,
+            endsAt,
+            availableCount: counters.available,
           },
           now,
         ),

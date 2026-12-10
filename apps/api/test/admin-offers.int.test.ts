@@ -8,7 +8,7 @@ import {
   OfferSummaryDto,
 } from '@dropvault/shared';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SESSION_COOKIE_NAME } from '../src/auth/sessions.js';
 import { ControllableClock } from '../src/clock.js';
 import type { AppConfig } from '../src/config.js';
@@ -339,6 +339,188 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
       });
       expect(expiredAdminStock.statusCode).toBe(401);
       expect(ErrorBody.parse(expiredAdminStock.json()).code).toBe(ErrorCode.UNAUTHORIZED);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('serves GET /api/admin/offers/:id/stock from a single MVCC snapshot under concurrent stock mutation', async () => {
+    const clock = new ControllableClock();
+    const app = buildServer({
+      config: makeConfig(dbUrl),
+      pool,
+      clock,
+      version: '0.1.0',
+    });
+
+    try {
+      const gameRow = (
+        await pool.query<{ id: string }>('SELECT id FROM games ORDER BY id ASC LIMIT 1')
+      ).rows[0]!;
+      const playerRow = (
+        await pool.query<{ id: string }>("SELECT id FROM users WHERE username = 'player1'")
+      ).rows[0]!;
+
+      const adminLogin = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'admin', password: 'admin1234' },
+      });
+      expect(adminLogin.statusCode).toBe(200);
+      const adminCookie = extractSessionCookie(adminLogin.headers['set-cookie']);
+
+      const now = clock.now();
+      const createRes = await app.inject({
+        method: 'POST',
+        url: '/api/admin/offers',
+        cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+        payload: {
+          gameId: gameRow.id,
+          title: 'Snapshot Consistency Drop',
+          description: 'Single MVCC snapshot test',
+          category: 'bundle',
+          priceCents: 999,
+          stockType: 'pooled',
+          totalStock: 1,
+          perPlayerLimit: 2,
+          opensAt: new Date(now.getTime() - 60_000).toISOString(),
+          endsAt: new Date(now.getTime() + 3_600_000).toISOString(),
+        },
+      });
+      expect(createRes.statusCode).toBe(201);
+      const offer = OfferSummaryDto.parse(createRes.json());
+
+      const origConnect = pool.connect.bind(pool) as (
+        cb?: (err: Error | undefined, client: pg.PoolClient, release: () => void) => void,
+      ) => Promise<pg.PoolClient> | void;
+      let concurrentMutationRan = false;
+      let snapshotTxCount = 0;
+
+      const connectSpy = vi.spyOn(pool, 'connect').mockImplementation(((
+        cb?: (err: Error | undefined, client: pg.PoolClient, release: () => void) => void,
+      ) => {
+        if (typeof cb === 'function') {
+          return origConnect(cb);
+        }
+        return (origConnect() as Promise<pg.PoolClient>).then((client) => {
+          const origClientQuery = client.query.bind(client) as (...args: unknown[]) => unknown;
+          const origRelease = client.release.bind(client) as (err?: Error | boolean) => void;
+          let isSnapshotTx = false;
+
+          client.release = ((err?: Error | boolean) => {
+            client.query = origClientQuery as pg.PoolClient['query'];
+            client.release = origRelease as pg.PoolClient['release'];
+            origRelease(err);
+          }) as pg.PoolClient['release'];
+
+          client.query = ((...args: unknown[]) => {
+            // pg-pool's pool.query() passes a callback to client.query; forward directly.
+            if (typeof args[args.length - 1] === 'function') {
+              return origClientQuery(...args);
+            }
+            const sql = typeof args[0] === 'string' ? args[0] : '';
+            if (sql.includes('REPEATABLE READ READ ONLY')) {
+              isSnapshotTx = true;
+              snapshotTxCount += 1;
+            }
+            const promise = origClientQuery(...args) as Promise<pg.QueryResult>;
+            if (isSnapshotTx && !concurrentMutationRan && sql.includes('FROM offers')) {
+              return promise.then(async (result) => {
+                concurrentMutationRan = true;
+                // Commit a concurrent reservation on a second connection mid-snapshot (after offers SELECT,
+                // before orders/usage SELECTs) to prove REPEATABLE READ keeps counters, dropState, and reconcile aligned.
+                const writer = (await origConnect()) as pg.PoolClient;
+                try {
+                  await writer.query('BEGIN');
+                  const upd = await writer.query(
+                    `UPDATE offers
+                     SET available_count = available_count - 1,
+                         reserved_count = reserved_count + 1
+                     WHERE id = $1 AND available_count >= 1`,
+                    [offer.id],
+                  );
+                  expect(upd.rowCount).toBe(1);
+                  await writer.query(
+                    `INSERT INTO orders (
+                       id, offer_id, buyer_id, recipient_id, quantity, amount_cents,
+                       status, expires_at, created_at, idempotency_key
+                     )
+                     VALUES ($1, $2, $3, $3, 1, 999, 'reserved', $4, $5, $6)`,
+                    [
+                      randomUUID(),
+                      offer.id,
+                      playerRow.id,
+                      new Date(now.getTime() + 420_000),
+                      now,
+                      randomUUID(),
+                    ],
+                  );
+                  await writer.query(
+                    `INSERT INTO player_offer_usage (offer_id, player_id, held, purchased)
+                     VALUES ($1, $2, 1, 0)
+                     ON CONFLICT (offer_id, player_id)
+                     DO UPDATE SET held = player_offer_usage.held + 1`,
+                    [offer.id, playerRow.id],
+                  );
+                  await writer.query('COMMIT');
+                } catch (err) {
+                  await writer.query('ROLLBACK').catch(() => {});
+                  throw err;
+                } finally {
+                  writer.release();
+                }
+                return result;
+              });
+            }
+            return promise;
+          }) as pg.PoolClient['query'];
+          return client;
+        });
+      }) as typeof pool.connect);
+      const querySpy = vi.spyOn(pool, 'query');
+
+      try {
+        const stockRes = await app.inject({
+          method: 'GET',
+          url: `/api/admin/offers/${offer.id}/stock`,
+          cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+        });
+        expect(stockRes.statusCode).toBe(200);
+        expect(concurrentMutationRan).toBe(true);
+        expect(snapshotTxCount).toBe(1);
+        // 1 pool.connect via resolveSession(pool.query) + 1 pool.connect for computeOfferStockSnapshot
+        expect(connectSpy).toHaveBeenCalledTimes(2);
+
+        const offerQueriesOutsideTx = querySpy.mock.calls.filter(
+          ([sql]) => typeof sql === 'string' && sql.includes('FROM offers'),
+        );
+        expect(offerQueriesOutsideTx).toEqual([]);
+
+        const firstPoll = OfferStockResponse.parse(stockRes.json());
+        expect(firstPoll.total).toBe(1);
+        expect(firstPoll.available).toBe(1);
+        expect(firstPoll.reserved).toBe(0);
+        expect(firstPoll.sold).toBe(0);
+        expect(firstPoll.dropState).toBe('live');
+        expect(firstPoll.reconcile).toEqual({ ok: true, diffs: [] });
+      } finally {
+        connectSpy.mockRestore();
+        querySpy.mockRestore();
+      }
+
+      // Subsequent poll sees the committed reservation consistently.
+      const nextPollRes = await app.inject({
+        method: 'GET',
+        url: `/api/admin/offers/${offer.id}/stock`,
+        cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+      });
+      expect(nextPollRes.statusCode).toBe(200);
+      const nextPoll = OfferStockResponse.parse(nextPollRes.json());
+      expect(nextPoll.available).toBe(0);
+      expect(nextPoll.reserved).toBe(1);
+      expect(nextPoll.sold).toBe(0);
+      expect(nextPoll.dropState).toBe('sold_out');
+      expect(nextPoll.reconcile).toEqual({ ok: true, diffs: [] });
     } finally {
       await app.close();
     }
