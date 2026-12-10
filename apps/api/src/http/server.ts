@@ -20,6 +20,7 @@ import { registerAdminRoutes } from '../routes/admin.js';
 import { registerAuthRoutes } from '../routes/auth.js';
 import { registerCatalogRoutes } from '../routes/catalog.js';
 import { registerInventoryRoutes } from '../routes/inventory.js';
+import { registerOrderRoutes } from '../routes/orders.js';
 import { registerWebhookRoutes } from '../routes/webhooks.js';
 import { registerErrorHandlers } from './errors.js';
 import { isApiOrTestPath } from './paths.js';
@@ -106,6 +107,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   registerAuthRoutes(app, { pool, clock, config });
   registerCatalogRoutes(app, { pool, clock });
   registerInventoryRoutes(app, { pool, clock, config });
+  registerOrderRoutes(app, { pool, clock });
   registerWebhookRoutes(app, { pool, clock, config, refundWorker });
   registerAdminRoutes(app, { pool, clock });
 
