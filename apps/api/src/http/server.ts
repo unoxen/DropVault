@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import fastifyStatic from '@fastify/static';
 import { HealthResponse } from '@dropvault/shared';
@@ -75,12 +76,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   if (config.WEB_DIST_DIR) {
-    const webRoot = path.resolve(config.WEB_DIST_DIR);
+    const resolvedRoot = path.resolve(config.WEB_DIST_DIR);
+    let webRoot = resolvedRoot;
+    try {
+      webRoot = realpathSync(resolvedRoot);
+    } catch {
+      webRoot = resolvedRoot;
+    }
     const assetsPrefix = `assets${path.sep}`;
 
     app.register(fastifyStatic, {
       root: webRoot,
       wildcard: false,
+      // Disable default `public, max-age=0` header which @fastify/static applies after setHeaders.
+      cacheControl: false,
       setHeaders: (res, filePath) => {
         const rel = path.relative(webRoot, filePath);
         if (rel.startsWith(assetsPrefix)) {
