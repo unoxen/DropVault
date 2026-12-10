@@ -45,11 +45,13 @@ describe.skipIf(!databaseUrl)('schema constraints integration', () => {
 
   beforeAll(async () => {
     adminPool = new pg.Pool({ connectionString: databaseUrl });
+    adminPool.on('error', () => {});
     await adminPool.query(`CREATE DATABASE "${tempDbName}"`);
 
     const targetUrl = new URL(databaseUrl!);
     targetUrl.pathname = `/${tempDbName}`;
     testPool = new pg.Pool({ connectionString: targetUrl.toString(), max: 5 });
+    testPool.on('error', () => {});
 
     const migrationsDir = path.resolve(import.meta.dirname, '../../../db/migrations');
     await runMigrations(testPool, migrationsDir);

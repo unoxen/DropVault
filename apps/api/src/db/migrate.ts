@@ -32,6 +32,7 @@ export async function runMigrations(
 
   const client = await pool.connect();
   const applied: string[] = [];
+  let destroyClient = false;
 
   try {
     await client.query('SELECT pg_advisory_lock($1::bigint)', [MIGRATION_LOCK_KEY]);
@@ -73,7 +74,11 @@ export async function runMigrations(
         ]);
         await client.query('COMMIT');
       } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          destroyClient = true;
+        }
         throw err;
       }
 
@@ -83,10 +88,12 @@ export async function runMigrations(
 
     return applied;
   } finally {
-    await client
-      .query('SELECT pg_advisory_unlock($1::bigint)', [MIGRATION_LOCK_KEY])
-      .catch(() => {});
-    client.release();
+    try {
+      await client.query('SELECT pg_advisory_unlock($1::bigint)', [MIGRATION_LOCK_KEY]);
+    } catch {
+      destroyClient = true;
+    }
+    client.release(destroyClient);
   }
 }
 

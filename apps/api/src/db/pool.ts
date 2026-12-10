@@ -5,8 +5,12 @@ export interface PoolConfig {
   DB_POOL_MAX: number;
 }
 
-export function createPool(config: PoolConfig): pg.Pool {
-  return new pg.Pool({
+export interface CreatePoolOptions {
+  onError?: (err: Error) => void;
+}
+
+export function createPool(config: PoolConfig, options?: CreatePoolOptions): pg.Pool {
+  const pool = new pg.Pool({
     connectionString: config.DATABASE_URL,
     max: config.DB_POOL_MAX,
     connectionTimeoutMillis: 10_000,
@@ -14,6 +18,17 @@ export function createPool(config: PoolConfig): pg.Pool {
     options:
       '-c lock_timeout=3000 -c statement_timeout=5000 -c idle_in_transaction_session_timeout=10000',
   });
+
+  // Prevent unhandled EventEmitter 'error' crashes when an idle client disconnects.
+  pool.on(
+    'error',
+    options?.onError ??
+      ((err: Error) => {
+        console.error('Idle PostgreSQL client error', err);
+      }),
+  );
+
+  return pool;
 }
 
 export async function withTransaction<T>(
@@ -21,15 +36,20 @@ export async function withTransaction<T>(
   fn: (client: pg.PoolClient) => Promise<T>,
 ): Promise<T> {
   const client = await pool.connect();
+  let destroyClient = false;
   try {
     await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
     const result = await fn(client);
     await client.query('COMMIT');
     return result;
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      destroyClient = true;
+    }
     throw err;
   } finally {
-    client.release();
+    client.release(destroyClient);
   }
 }

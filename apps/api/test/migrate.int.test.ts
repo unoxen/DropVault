@@ -33,16 +33,19 @@ describe.skipIf(!databaseUrl)('runMigrations integration', () => {
 
   beforeAll(async () => {
     adminPool = new pg.Pool({ connectionString: databaseUrl });
+    adminPool.on('error', () => {});
     await adminPool.query(`CREATE DATABASE "${tempDbName}"`);
     await adminPool.query(`CREATE DATABASE "${concurrentDbName}"`);
 
     const targetUrl = new URL(databaseUrl!);
     targetUrl.pathname = `/${tempDbName}`;
     testPool = new pg.Pool({ connectionString: targetUrl.toString(), max: 5 });
+    testPool.on('error', () => {});
 
     const concUrl = new URL(databaseUrl!);
     concUrl.pathname = `/${concurrentDbName}`;
     concurrentPool = new pg.Pool({ connectionString: concUrl.toString(), max: 10 });
+    concurrentPool.on('error', () => {});
   });
 
   afterAll(async () => {
