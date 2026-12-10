@@ -30,6 +30,7 @@ DropVault is a limited-drop store for in-game offers. It supports pooled and num
 - Unit/integration tests: `pnpm test`
 - Format check: `pnpm format:check`
 - Proof tests (in compose): `docker compose --profile test run --rm proof-tests`
+- Verify (proof tests + report): `./scripts/verify.sh`
 - Re-seed: `docker compose exec api node apps/api/dist/seed.js --reset` (host: `pnpm seed -- --reset`)
 - Service logs: `docker compose logs -f api`
 
@@ -62,7 +63,7 @@ DropVault is a limited-drop store for in-game offers. It supports pooled and num
 
 - Never weaken, skip, or delete an assertion to make a test pass.
 - Proof tests are black-box HTTP tests against the running stack, create their own drops and players, and run sequentially (`fileParallelism: false`).
-- The four proof tests are the definition of correct (added in step 6):
+- The four proof tests are the definition of correct:
   1. No oversell on pooled stock under high concurrency.
   2. One winner per numbered serial + per-player purchase limit enforced.
   3. Webhook exactly-once confirmation and idempotent replay/late-webhook handling.
@@ -89,4 +90,4 @@ DropVault is a limited-drop store for in-game offers. It supports pooled and num
 
 ## 11. Verify Skill
 
-- `.agents/skills/verify-dropvault/SKILL.md` (added in step 6) runs the proof tests and prints the report.
+- `.agents/skills/verify-dropvault/SKILL.md` runs the proof tests and prints the report.
