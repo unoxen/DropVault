@@ -90,6 +90,26 @@ Create a detailed prompt for the step 3
 ### Prompt 12
 Create a prompt to adress the listed issues
 
+### Prompt 13
+3 steps from the plan are impelemented
+adversarial-review Review the current implementation
+
+### Prompt 14
+`/compact` summaraize the chat. Leave only sammary, the task attached document, and the plan
+
+### Prompt 15
+Create a detailed prompt for the step 4
+
+### Prompt 16
+Create a detailed prompt for the step 5
+
+### Prompt 17
+5 steps from the plan are impelemented
+`/adversarial-review` Review the current implementation
+
+### Prompt 18
+Create a prompt to adress the listed issues
+
 ## Conversation: DropVault Step 1 Bootstrap
 
 ### Prompt 1
@@ -2715,4 +2735,110 @@ After each fix and a new test case run /test-audit st-audit to make sure no new 
 Address proposed fixes and add missing test cases
 
 After each fix and a new test case run /test-audit st-audit to make sure no new issue comes up.
+````
+
+## DropVault Pre-Step 6 Hardening Fixes
+
+### Prompt 1
+````
+/goal 
+# Prompt — DropVault Pre-Step-6 Hardening Fixes (Adversarial Review)
+
+> Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the review conversation.
+
+---
+
+You are applying 5 focused hardening fixes in `/Users/admin/Projects/DropVault` identified during the adversarial review of Steps 4–5 (HEAD `b862426`). Read `AGENTS.md` first and follow every rule in it.
+
+No new features, no schema changes, no Step 6 proof tests or UI work. Keep diffs minimal, scoped, and backed by regression tests.
+
+---
+
+## Fixes to apply
+
+### 1. [Risk] Single MVCC snapshot for `GET /api/admin/offers/:id/stock`
+- **Problem:** `apps/api/src/routes/admin.ts` queries `offers` outside a transaction and then calls `computeOfferInvariants(pool, offerId)` which starts a separate `REPEATABLE READ READ ONLY` transaction and queries `offers` a second time. Under a live drop (2 s polling), the returned counters and `reconcile` badge can reflect two different snapshots, and each poll acquires two pool connections instead of one.
+- **Fix:**
+  - In `apps/api/src/services/invariants.ts`, add `opens_at, ends_at` to the existing `SELECT ... FROM offers` inside the `REPEATABLE READ READ ONLY` transaction.
+  - Export `computeOfferStockSnapshot(pool: pg.Pool, offerId: string): Promise<{ invariants: OfferInvariantsResponse; opensAt: Date; endsAt: Date } | null>`, and implement `computeOfferInvariants(pool, offerId)` as a thin wrapper returning `snapshot?.invariants ?? null` (so `/__test/invariants/:offerId` and `OfferInvariantsResponse` remain unchanged).
+  - In `apps/api/src/routes/admin.ts`, update `GET /api/admin/offers/:id/stock` to call only `computeOfferStockSnapshot(pool, offerId)` (remove the separate pre-query) and build `OfferStockResponse` from `snapshot.invariants.counters`, `snapshot.opensAt`, `snapshot.endsAt`, and `snapshot.invariants.ok / diffs`.
+- **Regression test:** Add a test in `apps/api/test/admin-offers.int.test.ts` (or a focused unit test on the handler / `computeOfferStockSnapshot`) verifying `GET /api/admin/offers/:id/stock` acquires only a single pool transaction/snapshot and derives `available/reserved/sold`, `dropState`, and `reconcile` consistently from that snapshot.
+
+### 2. [Risk] Fast, abortable shutdown for `RefundWorker`
+- **Problem:** During `docker compose down`, `api` and `payments-mock` receive `SIGTERM` concurrently. `RefundWorker.stop()` awaits `this.inFlight` while `processPendingOnce()` loops sequentially over up to 50 rows without checking a stopping flag or aborting outbound `fetch`, risking up to `50 × 5s` shutdown hang (`SIGKILL` past Docker's 10 s grace period).
+- **Fix:**
+  - In `apps/api/src/jobs/refunds.ts`:
+    - Add optional `signal?: AbortSignal` to `RefundProviderClient.refundPayment(...)`.
+    - In `HttpRefundProviderClient.refundPayment(...)`, pass `signal: params.signal ? AbortSignal.any([params.signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs)` to `fetch`.
+    - In `RefundWorker`, track `private stopping = false` and `private stopController = new AbortController()`.
+    - In `start()`: reset `this.stopping = false`; if `this.stopController.signal.aborted`, create a fresh `AbortController`.
+    - In `stop()`: set `this.stopping = true`, `this.enabled = false`, clear `this.timer`, call `this.stopController.abort()`, then await `this.inFlight`.
+    - In `processPendingOnce()`: check `if (this.stopping) break;` at the top of the loop; pass `signal: this.stopController.signal` to `this.provider.refundPayment(...)`; if an error occurs while `this.stopping` (or `this.stopController.signal.aborted`), break out cleanly without continuing to remaining rows or logging a spurious failure warning.
+- **Regression test:** Add unit tests in `apps/api/test/refund-worker.test.ts` proving:
+  - When `processPendingOnce()` is mid-batch (e.g., 3 pending rows) and blocked on row 1's `provider.refundPayment({ signal })`, calling `worker.stop()` aborts `signal`, immediately terminates the batch without starting rows 2–3, and resolves `stop()` promptly.
+  - `HttpRefundProviderClient.refundPayment()` aborts promptly when the caller's `signal` aborts.
+
+### 3. [Minor] Abort in-flight async fetches in `WebhookDispatcher.close()`
+- **Problem:** `WebhookDispatcher.close()` cancels pending `setTimeout` timers, but any already-dispatched async `fetchFn` waits up to `AbortSignal.timeout(10_000)` before resolving.
+- **Fix:**
+  - In `apps/payments-mock/src/dispatcher.ts`:
+    - Add `private readonly closeController = new AbortController()`.
+    - In `close()`, set `this.closed = true`, call `this.closeController.abort()`, cancel `activeTimers`, and await `Promise.allSettled([...this.inFlightAsync])`.
+    - In `deliverStep()`, pass `signal: AbortSignal.any([this.closeController.signal, AbortSignal.timeout(10_000)])` to `this.fetchFn(...)`. If `this.closed` is true when `fetchFn` rejects/aborts, return `null` without recording a spurious error delivery in `store`.
+- **Regression test:** Add a test in `apps/payments-mock/test/simulate.test.ts` proving that when an async webhook is actively in-flight inside a hung `fetchFn` (respecting `init.signal`), calling `app.close()` aborts `init.signal`, resolves promptly (well under 1 s), and does not record a bogus delivery.
+
+### 4. [Minor] Start background workers after `app.listen(...)`
+- **Problem:** In `apps/api/src/main.ts`, `workers?.sweeper.start()` and `workers?.refundWorker.start()` run before `await app.listen(...)`, so workers can fire a tick if port binding fails (`EADDRINUSE`).
+- **Fix:**
+  - In `apps/api/src/main.ts`, move `workers?.sweeper.start(); workers?.refundWorker.start();` to run immediately *after* `await app.listen({ host: '0.0.0.0', port: config.PORT });`.
+  - Keep `bootstrapApp()` unchanged (still does not auto-start workers).
+
+### 5. [Minor] Preserve `.vscode/launch.json` in `.gitignore`
+- **Problem:** `.gitignore` ignores all of `.vscode/` without negating `.vscode/launch.json` (a tracked deliverable documented in `AGENTS.md`).
+- **Fix:**
+  - In `.gitignore`, replace `.vscode/` with:
+    ```gitignore
+    .vscode/*
+    !.vscode/launch.json
+    ```
+
+---
+
+## Verification (run all of it, report actual output)
+
+```bash
+pnpm typecheck
+pnpm format:check
+pnpm build
+pnpm --filter @dropvault/payments-mock test
+set -a && source .env && set +a && pnpm test
+git check-ignore -v .vscode/launch.json || true   # must NOT be ignored (empty output, exit 1)
+git check-ignore -v .vscode/settings.json         # MUST be ignored
+git status --porcelain
+```
+
+**Acceptance criteria:**
+- Every command above passes with zero skipped tests.
+- `git check-ignore -v .vscode/launch.json` reports nothing (not ignored), while `.vscode/settings.json` is ignored.
+- Preserve existing entries in `AI_LOG.md` and append this prompt verbatim at the end.
+
+---
+
+## Commits (in this order, conventional messages, no squash, no push)
+
+1. `fix(api): serve admin stock and reconcile from a single snapshot and start workers after listen`
+2. `fix(api): abort in-flight refund HTTP calls and exit loop early on worker stop`
+3. `fix(payments-mock): abort in-flight async webhook fetches on dispatcher close`
+4. `chore: keep .vscode/launch.json unignored in .gitignore`
+5. `docs: append pre-step-6 hardening prompt to AI_LOG.md`
+
+---
+
+## Final report format
+
+1. **Files modified**, grouped by fix #1–#5.
+2. **Commands run**, each with pass/fail and observed output.
+3. **Deviations**, if any, with reason.
+
+When you finish implementation, validate it with using /test-audit 
 ````
