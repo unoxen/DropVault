@@ -1190,3 +1190,125 @@ Reserve endpoint (`POST /api/offers/:id/reserve`), checkout, release, sweeper / 
 3. **Deviations** from this prompt, each with the reason.
 4. **Open issues / risks** for step 4.
 `````
+
+## Pre-Step-4 Hardening (Adversarial Review Fixes)
+
+`````markdown
+/goal 
+# DropVault — Pre-Step-4 Hardening Prompt (Adversarial Review Fixes)
+
+Read `AGENTS.md` first and inspect the current working tree (`git status`, `git diff`) before editing any files.
+
+Address all findings from the Step 1–3 adversarial review below before moving on to Step 4. Keep diffs focused and minimal, add regression tests for every fix, never weaken existing assertions, and commit changes with clean conventional commit messages (no squashing).
+
+---
+
+## 1. Blockers (Must Fix First)
+
+### 1.1 Attach `pool.on('error', ...)` to prevent process crashes on idle DB disconnects
+- **Files:** `apps/api/src/db/pool.ts`, `apps/api/src/main.ts`
+- **Requirement:**
+  - Extend `createPool(config, options?)` (keeping backward compatibility for callers that pass only `config`) to accept an optional `onError?: (err: Error) => void` callback.
+  - Attach `pool.on('error', ...)` inside `createPool()` so an idle client disconnect (Postgres restart, `pg_terminate_backend`, TCP drop) never triggers an uncaught Node `EventEmitter` crash. Default to `console.error` (or a no-op/safe fallback) when `onError` is omitted.
+  - In `apps/api/src/main.ts`, wire `pool.on('error', (err) => app.log.error({ err }, 'Idle PostgreSQL client error'))` (or pass a logger bridge into `createPool` once `app` exists, replacing/forwarding to `app.log.error`).
+- **Test:** Add a unit test verifying that emitting `'error'` on the pool returned by `createPool` does not throw an uncaught error and invokes the `onError` callback.
+
+### 1.2 Destroy poisoned DB clients when `ROLLBACK` or `pg_advisory_unlock` fails
+- **Files:** `apps/api/src/db/pool.ts`, `apps/api/src/db/migrate.ts`
+- **Requirement:**
+  - In `withTransaction()` (`apps/api/src/db/pool.ts`), track `let destroyClient = false`. If `client.query('ROLLBACK')` rejects in the `catch` block, set `destroyClient = true`, and call `client.release(destroyClient)` in `finally` so `pg.Pool` discards broken or stuck-in-tx (`25P02`) connections instead of handing them to the next request.
+  - In `runMigrations()` (`apps/api/src/db/migrate.ts`), track `let destroyClient = false`. Set `destroyClient = true` if either a migration `ROLLBACK` fails or `SELECT pg_advisory_unlock(...)` fails in `finally`, and call `client.release(destroyClient)` so a session-level advisory lock can never remain stuck on a pooled connection.
+- **Test:** Add unit tests (with a mocked `pg.Pool` / `pg.PoolClient`) covering:
+  - `withTransaction`: normal commit → `release(false)` / `release()`; `fn` throws + `ROLLBACK` succeeds → `release(false)`; `fn` throws + `ROLLBACK` rejects → `release(true)` and original error rethrown.
+  - `runMigrations`: `pg_advisory_unlock` failure → `release(true)`.
+
+### 1.3 Clean working tree, `AI_LOG.md`, and `pnpm format:check`
+- **Files:** `55e2347b-e699-447a-a76d-5f7c2672c4f0.history.md` (untracked), `AI_LOG.md`
+- **Requirement:**
+  - Delete the untracked `55e2347b-e699-447a-a76d-5f7c2672c4f0.history.md` file in the repo root (it currently breaks `pnpm format:check`).
+  - Clean up the uncommitted edit in `AI_LOG.md` that contains a machine-local `file:///Users/admin/Projects/DropVault/...` link and duplicates the Step 3 prompt already committed in `3cee41a`. Follow `AGENTS.md` §10: keep only verbatim main prompts in chronological order, and append this prompt verbatim at the end.
+
+---
+
+## 2. Risks
+
+### 2.1 Map Fastify client parse errors (`4xx`) to `ErrorCode.VALIDATION_FAILED`, not `500 INTERNAL`
+- **Files:** `apps/api/src/http/errors.ts`, `apps/api/test/errors.test.ts`
+- **Requirement:**
+  - In `registerErrorHandlers()` (`setErrorHandler`), handle Fastify client-side request/body-parse errors where `err.statusCode` is a `4xx` (e.g., `FST_ERR_CTP_INVALID_JSON_BODY` `400`, `FST_ERR_CTP_EMPTY_JSON_BODY` `400`, `FST_ERR_CTP_INVALID_MEDIA_TYPE` `415`, `FST_ERR_CTP_BODY_TOO_LARGE` `413`) by returning `{ code: ErrorCode.VALIDATION_FAILED, message, requestId }` with the `4xx` status code (not `500 INTERNAL`) and without logging them as unhandled `error`s.
+  - Ensure `sendError()` unconditionally sets `reply.header('Cache-Control', 'no-store')` so no error response can ever inherit a cacheable `Cache-Control` header.
+- **Test:** In `apps/api/test/errors.test.ts`, add tests sending:
+  - malformed JSON (`"{bad"`) with `Content-Type: application/json` → `400 VALIDATION_FAILED`, `Cache-Control: no-store`,
+  - empty body with `Content-Type: application/json` → `400 VALIDATION_FAILED`,
+  - unsupported `Content-Type: text/plain` on a JSON POST route → `415 VALIDATION_FAILED` (not `500`).
+
+### 2.2 Bound integer DTO fields to prevent PostgreSQL `int4`/`int8` overflow (`500 INTERNAL`)
+- **Files:** `packages/shared/src/index.ts`, `apps/api/test/shared.test.ts`, `apps/api/test/catalog.int.test.ts`, `apps/api/test/admin-offers.int.test.ts`
+- **Requirement:**
+  - Define `PG_INT4_MAX = 2_147_483_647` (internal constant in `packages/shared/src/index.ts`).
+  - In `CatalogQuery`:
+    - Cap `minPriceCents` and `maxPriceCents` at `.max(PG_INT4_MAX)`.
+    - Cap `page` at `.max(100_000)` so `(page - 1) * pageSize` is always a safe integer well within Postgres bounds.
+  - In `CreateOfferRequest`:
+    - Cap `priceCents` at `.max(10_000_000)` (\$100,000 max per unit).
+    - Cap `perPlayerLimit` at `.max(100_000)`.
+    - In `.superRefine`, verify `val.priceCents * Math.min(val.perPlayerLimit, val.totalStock) <= PG_INT4_MAX` so a valid reservation in Step 4 can never overflow `orders.amount_cents` (`int4`).
+- **Test:**
+  - Unit tests in `apps/api/test/shared.test.ts` rejecting out-of-range `minPriceCents`, `maxPriceCents`, `page`, `priceCents`, `perPlayerLimit`, and `priceCents * min(perPlayerLimit, totalStock) > PG_INT4_MAX`.
+  - Integration checks in `catalog.int.test.ts` (`minPriceCents=3000000000`, `page=10000000000000000` → `400 VALIDATION_FAILED`) and `admin-offers.int.test.ts` (`priceCents: 3000000000`, `perPlayerLimit: 3000000000` → `400 VALIDATION_FAILED`).
+
+### 2.3 Never cache error responses from `GET /api/games`
+- **Files:** `apps/api/src/routes/catalog.ts`, `apps/api/test/catalog.int.test.ts` (or `apps/api/test/errors.test.ts`)
+- **Requirement:**
+  - In `GET /api/games`, move `reply.header('Cache-Control', 'public, max-age=300')` to *after* `await pool.query(...)` succeeds (in addition to `sendError()` forcing `Cache-Control: no-store`).
+- **Test:** Add a test using a failing/busy mock pool on `GET /api/games` proving that `503 SERVER_BUSY` and `500 INTERNAL` return `Cache-Control: no-store` (never `public, max-age=300`).
+
+### 2.4 Gate boot-time auto-seed against `APP_ENV=production`
+- **Files:** `apps/api/src/main.ts`
+- **Requirement:**
+  - Run `await seedDatabase(pool, clock, { logger: app.log })` in `apps/api/src/main.ts` only when `config.APP_ENV !== 'production'`, so booting against a fresh production database never silently inserts default weak credentials (`admin`/`admin1234`, `player1..5`/`player1234`).
+  - Keep `runMigrations()` running in all environments.
+
+---
+
+## 3. Minors
+
+### 3.1 Consistent pathname matching for `/api` and `/__test`
+- **Files:** `apps/api/src/http/paths.ts` (small helper, or inline export from `errors.ts`/`server.ts`), `apps/api/src/http/server.ts`, `apps/api/src/http/errors.ts`, `apps/api/src/auth/middleware.ts`, `apps/api/test/health.test.ts`
+- **Requirement:**
+  - Extract a tiny helper (`getPathname(url)` / `isApiOrTestPath(url)`) that strips query strings (`url.split('?')[0]`) and matches exact segment boundaries (`/api`, `/api/...`, `/__test`, `/__test/...`).
+  - Use it in `server.ts` (`onSend` default `Cache-Control: no-store`), `middleware.ts` (session hook only on `/api` / `/api/...`, skipping `/api/health` and `/api/games`), and `errors.ts` (`setNotFoundHandler` SPA fallback skips `/api`, `/api/...`, `/__test`, `/__test/...` while allowing SPA routes like `/api-status`).
+- **Test:** In `apps/api/test/health.test.ts`, assert:
+  - `GET /api?probe=1` returns `404` with `Cache-Control: no-store`,
+  - `GET /api-status` with `Accept: text/html` returns SPA `index.html` (`200`),
+  - `GET /__test/missing` with `Accept: text/html` returns `404` JSON with `Cache-Control: no-store`.
+
+### 3.2 Avoid redundant `scrypt` hashing in `seedDatabase` when already seeded
+- **Files:** `apps/api/src/db/seed.ts`
+- **Requirement:**
+  - When `!reset`, perform a fast pre-check `SELECT EXISTS (SELECT 1 FROM games) AS seeded` before computing the 6 `scrypt` password hashes and building the in-memory dataset.
+  - Keep the authoritative `SELECT EXISTS (SELECT 1 FROM games)` check inside the `pg_advisory_xact_lock` transaction so concurrent first-boot invocations remain completely race-free.
+
+### 3.3 Revoke prior session on re-login
+- **Files:** `apps/api/src/routes/auth.ts`, `apps/api/test/auth.int.test.ts`
+- **Requirement:**
+  - In `POST /api/auth/login`, after credentials are verified and before/while issuing the new session, if `req.cookies[SESSION_COOKIE_NAME]` is a non-empty string, delete that prior session hash via `deleteSession(pool, previousToken)`.
+- **Test:** In `apps/api/test/auth.int.test.ts`, log in as `admin`, then log in as `player1` while sending `admin`'s session cookie on the login request; verify `player1`'s new cookie works and `admin`'s old cookie now returns `401 UNAUTHORIZED` and its row is deleted from `sessions`.
+
+---
+
+## 4. Verification & Commits
+
+1. Run full local verification gates (with Postgres running so all integration tests execute — zero skipped DB tests):
+   - `pnpm typecheck`
+   - `REQUIRE_DB=true pnpm test`
+   - `pnpm format:check`
+2. Verify `git status` is clean (no untracked temp/history files).
+3. Commit in logical, conventional commits (e.g., `fix(api): harden pg pool error handling and client release`, `fix(api): handle Fastify parse errors, cache-control on errors, and prod seed guard`, `fix(shared): bound integer DTO fields against pg int overflow`, `docs: clean up AI_LOG.md`).
+4. Report:
+   - Files changed and commit hashes.
+   - Exact command outputs for `pnpm typecheck`, `REQUIRE_DB=true pnpm test`, and `pnpm format:check`.
+   - Any deviations or remaining risks before Step 4.
+
+After you finish, validate the plan with /test-audit and address any proposed fixes and missing test cases.
+`````
