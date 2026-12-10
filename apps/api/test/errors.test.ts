@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { SystemClock } from '../src/clock.js';
 import type { AppConfig } from '../src/config.js';
+import { AppError } from '../src/http/errors.js';
 import { buildServer } from '../src/http/server.js';
 
 function makeConfig(): AppConfig {
@@ -140,6 +141,22 @@ describe('HTTP error handler contract', () => {
     const parsed = ErrorBody.parse(res.json());
     expect(parsed.code).toBe(ErrorCode.INTERNAL);
     expect(parsed.message).toBe('Internal server error');
+    expect(parsed.requestId).toBe(res.headers['x-request-id']);
+  });
+
+  it('maps AppError to its configured statusCode, code, and message', async () => {
+    const app = createApp();
+    app.get('/api/forbidden-probe', async () => {
+      throw new AppError(403, ErrorCode.FORBIDDEN, 'Insufficient permissions');
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/api/forbidden-probe' });
+    expect(res.statusCode).toBe(403);
+    expect(res.headers['cache-control']).toBe('no-store');
+
+    const parsed = ErrorBody.parse(res.json());
+    expect(parsed.code).toBe(ErrorCode.FORBIDDEN);
+    expect(parsed.message).toBe('Insufficient permissions');
     expect(parsed.requestId).toBe(res.headers['x-request-id']);
   });
 });

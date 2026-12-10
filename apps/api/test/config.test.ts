@@ -20,6 +20,7 @@ describe('parseConfig', () => {
     expect(cfg.TEST_CONTROLS).toBe(false);
     expect(cfg.RESERVATION_TTL_SECONDS).toBe(420);
     expect(cfg.GIFT_CLAIM_TTL_HOURS).toBe(72);
+    expect(cfg.SESSION_TTL_HOURS).toBe(24);
   });
 
   it('fails when WEBHOOK_SECRET is missing', () => {
@@ -94,5 +95,18 @@ describe('parseConfig', () => {
     expect(parseConfig({ ...validEnv, DB_POOL_MAX: '200' }).DB_POOL_MAX).toBe(200);
     expect(() => parseConfig({ ...validEnv, DB_POOL_MAX: '0' })).toThrow(ConfigError);
     expect(() => parseConfig({ ...validEnv, DB_POOL_MAX: '201' })).toThrow(ConfigError);
+
+    // SESSION_TTL_HOURS boundaries
+    expect(parseConfig({ ...validEnv, SESSION_TTL_HOURS: '1' }).SESSION_TTL_HOURS).toBe(1);
+    for (const invalid of ['0', '-1', '1.5', 'abc']) {
+      let caught: unknown;
+      try {
+        parseConfig({ ...validEnv, SESSION_TTL_HOURS: invalid });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ConfigError);
+      expect((caught as ConfigError).issues.some((i) => i.key === 'SESSION_TTL_HOURS')).toBe(true);
+    }
   });
 });

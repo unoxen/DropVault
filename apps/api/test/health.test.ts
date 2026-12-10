@@ -103,7 +103,11 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
       version: '0.1.0',
     });
 
-    const res = await app.inject({ method: 'GET', url: '/api/health' });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/health',
+      cookies: { dv_session: 'active-browser-cookie' },
+    });
     expect(res.statusCode).toBe(503);
     expect(res.headers['cache-control']).toBe('no-store');
     expect(res.headers['x-request-id']).toMatch(UUID_RE);

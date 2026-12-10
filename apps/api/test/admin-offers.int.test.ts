@@ -77,6 +77,8 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
 
   it('enforces 401 for anonymous and 403 for player1, and lets admin create pooled and numbered drops', async () => {
     const clock = new ControllableClock();
+    // Shift clock +48h ahead of wall time so any accidental SQL now()/Date.now() in created_at is caught.
+    clock.advance(48 * 3_600_000);
     const app = buildServer({
       config: makeConfig(dbUrl),
       pool,
@@ -85,9 +87,12 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
     });
 
     try {
-      const gameRow = (await pool.query<{ id: string }>('SELECT id FROM games LIMIT 1')).rows[0]!;
-      const existingOfferRow = (await pool.query<{ id: string }>('SELECT id FROM offers LIMIT 1'))
-        .rows[0]!;
+      const gameRow = (
+        await pool.query<{ id: string }>('SELECT id FROM games ORDER BY id ASC LIMIT 1')
+      ).rows[0]!;
+      const existingOfferRow = (
+        await pool.query<{ id: string }>('SELECT id FROM offers ORDER BY id ASC LIMIT 1')
+      ).rows[0]!;
 
       const now = clock.now();
       const opensAt = new Date(now.getTime() + 60_000).toISOString();
@@ -157,16 +162,26 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
       const adminCookie = extractSessionCookie(adminLogin.headers['set-cookie']);
 
       // Create pooled drop
+      const beforeCreateMs = clock.now().getTime();
       const pooledCreateRes = await app.inject({
         method: 'POST',
         url: '/api/admin/offers',
         cookies: { [SESSION_COOKIE_NAME]: adminCookie },
         payload: validPooledPayload,
       });
+      const afterCreateMs = clock.now().getTime();
       expect(pooledCreateRes.statusCode).toBe(201);
       const pooledCreated = OfferSummaryDto.parse(pooledCreateRes.json());
       expect(pooledCreated.stockType).toBe('pooled');
       expect(pooledCreated.availableCount).toBe(50);
+
+      const persistedCreatedAt = (
+        await pool.query<{ created_at: Date }>('SELECT created_at FROM offers WHERE id = $1', [
+          pooledCreated.id,
+        ])
+      ).rows[0]!.created_at.getTime();
+      expect(persistedCreatedAt).toBeGreaterThanOrEqual(beforeCreateMs);
+      expect(persistedCreatedAt).toBeLessThanOrEqual(afterCreateMs);
 
       const pooledUnitsCount = (
         await pool.query<{ cnt: number }>(
@@ -229,7 +244,13 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
       expect(numberedDetail.units).toHaveLength(25);
       expect(numberedDetail.units.every((u) => u.state === 'available')).toBe(true);
 
-      // Invalid payloads -> 400 VALIDATION_FAILED
+      // Invalid payloads -> 400 VALIDATION_FAILED without mutating offers or units
+      const countsBeforeInvalid = (
+        await pool.query<{ offers: number; units: number }>(
+          'SELECT (SELECT COUNT(*)::int FROM offers) AS offers, (SELECT COUNT(*)::int FROM units) AS units',
+        )
+      ).rows[0]!;
+
       const invalidCases = [
         { ...validPooledPayload, endsAt: opensAt },
         { ...validPooledPayload, gameId: randomUUID() },
@@ -249,6 +270,13 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
         expect(res.statusCode).toBe(400);
         expect(ErrorBody.parse(res.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
       }
+
+      const countsAfterInvalid = (
+        await pool.query<{ offers: number; units: number }>(
+          'SELECT (SELECT COUNT(*)::int FROM offers) AS offers, (SELECT COUNT(*)::int FROM units) AS units',
+        )
+      ).rows[0]!;
+      expect(countsAfterInvalid).toEqual(countsBeforeInvalid);
 
       // Admin stock endpoint error cases: 400 invalid UUID, 404 unknown UUID
       const badStockId = await app.inject({
@@ -286,6 +314,25 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
       });
       expect(endedStockRes.statusCode).toBe(200);
       expect(OfferStockResponse.parse(endedStockRes.json()).dropState).toBe('ended');
+
+      // Advance Clock past SESSION_TTL_HOURS -> expired admin session rejected with 401 UNAUTHORIZED
+      clock.advance(24 * 3_600_000);
+      const expiredAdminCreate = await app.inject({
+        method: 'POST',
+        url: '/api/admin/offers',
+        cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+        payload: validPooledPayload,
+      });
+      expect(expiredAdminCreate.statusCode).toBe(401);
+      expect(ErrorBody.parse(expiredAdminCreate.json()).code).toBe(ErrorCode.UNAUTHORIZED);
+
+      const expiredAdminStock = await app.inject({
+        method: 'GET',
+        url: `/api/admin/offers/${pooledCreated.id}/stock`,
+        cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+      });
+      expect(expiredAdminStock.statusCode).toBe(401);
+      expect(ErrorBody.parse(expiredAdminStock.json()).code).toBe(ErrorCode.UNAUTHORIZED);
     } finally {
       await app.close();
     }

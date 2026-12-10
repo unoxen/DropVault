@@ -4,8 +4,8 @@ import { Writable } from 'node:stream';
 import { AuthResponse, ErrorBody, ErrorCode } from '@dropvault/shared';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { SESSION_COOKIE_NAME } from '../src/auth/sessions.js';
-import { ControllableClock } from '../src/clock.js';
+import { SESSION_COOKIE_NAME, hashSessionToken } from '../src/auth/sessions.js';
+import { ControllableClock, type Clock } from '../src/clock.js';
 import type { AppConfig } from '../src/config.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createPool } from '../src/db/pool.js';
@@ -66,8 +66,14 @@ describe.skipIf(!databaseUrl)('Auth & session integration', () => {
     }
   });
 
-  it('logs in player1, sets HttpOnly cookie, resolves /me, expires via Clock, and logs out', async () => {
-    const clock = new ControllableClock();
+  it('logs in player1, stores sha256 hash using Clock, resolves /me, expires at exact boundary, and deletes session on logout', async () => {
+    let fixedNowMs = new Date('2027-01-15T12:00:00.000Z').getTime();
+    const baseMs = fixedNowMs;
+    const clock: Clock = {
+      now: () => new Date(fixedNowMs),
+      offsetMs: () => fixedNowMs - baseMs,
+    };
+
     const logChunks: string[] = [];
     const loggerStream = new Writable({
       write(chunk, _enc, cb) {
@@ -105,7 +111,21 @@ describe.skipIf(!databaseUrl)('Auth & session integration', () => {
       const rawToken = cookieStr.split(';')[0]!.split('=')[1]!;
       expect(rawToken.length).toBeGreaterThan(20);
 
-      // /me with valid cookie
+      // Verify persisted session stores sha256(rawToken) (not plaintext) and uses Clock for expires_at
+      const expectedHash = hashSessionToken(rawToken);
+      const sessionRows = (
+        await pool.query<{ token_hash: Buffer; user_id: string; expires_at: Date }>(
+          'SELECT token_hash, user_id, expires_at FROM sessions WHERE token_hash = $1',
+          [expectedHash],
+        )
+      ).rows;
+      expect(sessionRows).toHaveLength(1);
+      expect(sessionRows[0]!.user_id).toBe(loginBody.user.id);
+      expect(sessionRows[0]!.token_hash.equals(Buffer.from(rawToken, 'utf8'))).toBe(false);
+      expect(sessionRows[0]!.expires_at.getTime()).toBe(baseMs + 24 * 3_600_000);
+
+      // /me valid 1ms before expiry
+      fixedNowMs = baseMs + 24 * 3_600_000 - 1;
       const meRes = await app.inject({
         method: 'GET',
         url: '/api/auth/me',
@@ -114,8 +134,8 @@ describe.skipIf(!databaseUrl)('Auth & session integration', () => {
       expect(meRes.statusCode).toBe(200);
       expect(AuthResponse.parse(meRes.json()).user.id).toBe(loginBody.user.id);
 
-      // Advance clock past SESSION_TTL_HOURS (24h + 1s)
-      clock.advance(24 * 3_600_000 + 1000);
+      // /me rejected at exact expires_at boundary (s.expires_at > $2)
+      fixedNowMs = baseMs + 24 * 3_600_000;
       const expiredMeRes = await app.inject({
         method: 'GET',
         url: '/api/auth/me',
@@ -124,8 +144,8 @@ describe.skipIf(!databaseUrl)('Auth & session integration', () => {
       expect(expiredMeRes.statusCode).toBe(401);
       expect(ErrorBody.parse(expiredMeRes.json()).code).toBe(ErrorCode.UNAUTHORIZED);
 
-      // Reset clock so session is valid again, then logout
-      clock.reset();
+      // Rewind clock so session is valid again, then logout and assert DB row deletion
+      fixedNowMs = baseMs;
       const logoutRes = await app.inject({
         method: 'POST',
         url: '/api/auth/logout',
@@ -134,6 +154,14 @@ describe.skipIf(!databaseUrl)('Auth & session integration', () => {
       expect(logoutRes.statusCode).toBe(204);
       const logoutCookie = String(logoutRes.headers['set-cookie']);
       expect(logoutCookie).toContain(`${SESSION_COOKIE_NAME}=;`);
+
+      const remainingSessions = (
+        await pool.query<{ cnt: number }>(
+          'SELECT COUNT(*)::int AS cnt FROM sessions WHERE token_hash = $1',
+          [expectedHash],
+        )
+      ).rows[0]!.cnt;
+      expect(remainingSessions).toBe(0);
 
       // Reusing logged-out cookie returns 401
       const afterLogoutRes = await app.inject({

@@ -16,6 +16,7 @@ import { runMigrations } from '../src/db/migrate.js';
 import { createPool } from '../src/db/pool.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { buildServer } from '../src/http/server.js';
+import { deriveDropState } from '../src/routes/catalog.js';
 
 const databaseUrl = process.env.DATABASE_URL;
 const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
@@ -98,22 +99,43 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
     }
   });
 
-  it('returns 3 games and 4 categories with public max-age=300 cache header', async () => {
+  it('returns 3 games and 4 categories with public max-age=300 cache header and skips session lookup', async () => {
+    const executedSql: string[] = [];
+    const spyPool = new Proxy(pool, {
+      get(target, prop, receiver) {
+        if (prop === 'query') {
+          return (...args: unknown[]) => {
+            const first = args[0];
+            const text =
+              typeof first === 'string' ? first : ((first as { text?: string }).text ?? '');
+            executedSql.push(text);
+            return (target.query as (...a: unknown[]) => unknown)(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
     const app = buildServer({
       config: makeConfig(dbUrl),
-      pool,
+      pool: spyPool,
       clock: new FixedControllableClock(baseNow),
       version: '0.1.0',
     });
 
     try {
-      const res = await app.inject({ method: 'GET', url: '/api/games' });
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/games',
+        cookies: { [SESSION_COOKIE_NAME]: 'some-session-cookie' },
+      });
       expect(res.statusCode).toBe(200);
       expect(res.headers['cache-control']).toBe('public, max-age=300');
 
       const parsed = GamesResponse.parse(res.json());
       expect(parsed.games).toHaveLength(3);
       expect(parsed.categories).toHaveLength(4);
+      expect(executedSql.some((sql) => /\bsessions\b/i.test(sql))).toBe(false);
     } finally {
       await app.close();
     }
@@ -195,6 +217,16 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
       expect(
         liveSoldOutBody.items.every((i) => i.dropState === 'live' || i.dropState === 'sold_out'),
       ).toBe(true);
+      expect(liveSoldOutBody.items.some((i) => i.dropState === 'live')).toBe(true);
+      expect(liveSoldOutBody.items.some((i) => i.dropState === 'sold_out')).toBe(true);
+
+      const endedRes = await app.inject({
+        method: 'GET',
+        url: '/api/offers?state=ended&pageSize=100',
+      });
+      const endedBody = CatalogResponse.parse(endedRes.json());
+      expect(endedBody.total).toBeGreaterThan(0);
+      expect(endedBody.items.every((i) => i.dropState === 'ended')).toBe(true);
 
       // opensFrom / opensTo narrowing to +5m and +15m featured drops
       const opensFrom = new Date(baseNow.getTime() + 4 * 60_000).toISOString();
@@ -217,13 +249,41 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
       expect(combinedBody.total).toBe(1);
       expect(combinedBody.items[0]!.id).toBe(fiveMinDrop.id);
 
-      // Search q including special LIKE metacharacters % and _ safely escaped
+      // Search q matching title, description, gameName, whitespace-only, >100 chars, and escaped %, _, \
       const qMatchRes = await app.inject({
         method: 'GET',
         url: `/api/offers?q=${encodeURIComponent(fiveMinDrop.title.slice(0, 12))}`,
       });
       const qMatchBody = CatalogResponse.parse(qMatchRes.json());
       expect(qMatchBody.items.some((i) => i.id === fiveMinDrop.id)).toBe(true);
+
+      const qGameNameRes = await app.inject({
+        method: 'GET',
+        url: `/api/offers?q=${encodeURIComponent('Aether Rift')}&pageSize=100`,
+      });
+      const qGameNameBody = CatalogResponse.parse(qGameNameRes.json());
+      expect(qGameNameBody.total).toBeGreaterThanOrEqual(50);
+      expect(qGameNameBody.items.every((i) => i.gameName === 'Aether Rift')).toBe(true);
+
+      const qDescRes = await app.inject({
+        method: 'GET',
+        url: `/api/offers?q=${encodeURIComponent('Limited vault allocation')}`,
+      });
+      expect(CatalogResponse.parse(qDescRes.json()).total).toBeGreaterThan(0);
+
+      const qWhitespaceRes = await app.inject({
+        method: 'GET',
+        url: '/api/offers?q=%20%20%20',
+      });
+      expect(qWhitespaceRes.statusCode).toBe(200);
+      expect(CatalogResponse.parse(qWhitespaceRes.json()).total).toBe(150);
+
+      const qTooLongRes = await app.inject({
+        method: 'GET',
+        url: `/api/offers?q=${'a'.repeat(101)}`,
+      });
+      expect(qTooLongRes.statusCode).toBe(400);
+      expect(ErrorBody.parse(qTooLongRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
 
       const qWildcardRes = await app.inject({
         method: 'GET',
@@ -232,25 +292,52 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
       expect(qWildcardRes.statusCode).toBe(200);
       expect(CatalogResponse.parse(qWildcardRes.json()).total).toBe(0);
 
-      // Invalid filter ranges & pagination bounds
-      const badPriceRes = await app.inject({
-        method: 'GET',
-        url: '/api/offers?minPriceCents=5000&maxPriceCents=1000',
-      });
-      expect(badPriceRes.statusCode).toBe(400);
-      expect(ErrorBody.parse(badPriceRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+      // Literal %, _, \ match only the offer containing those exact characters
+      const specialOfferId = randomUUID();
+      const gameId = (
+        await pool.query<{ id: string }>('SELECT id FROM games ORDER BY id ASC LIMIT 1')
+      ).rows[0]!.id;
+      try {
+        await pool.query(
+          `INSERT INTO offers (
+             id, game_id, title, description, category, price_cents, stock_type,
+             total_stock, available_count, reserved_count, sold_count,
+             per_player_limit, opens_at, ends_at, created_at
+           )
+           VALUES ($1, $2, $3, 'Special char test', 'skin', 500, 'pooled', 10, 10, 0, 0, 1, $4, $5, $4)`,
+          [
+            specialOfferId,
+            gameId,
+            '50%_Off\\Vault',
+            baseNow,
+            new Date(baseNow.getTime() + 3_600_000),
+          ],
+        );
+        const literalMatchRes = await app.inject({
+          method: 'GET',
+          url: `/api/offers?q=${encodeURIComponent('50%_Off\\Vault')}`,
+        });
+        const literalMatchBody = CatalogResponse.parse(literalMatchRes.json());
+        expect(literalMatchBody.total).toBe(1);
+        expect(literalMatchBody.items[0]!.id).toBe(specialOfferId);
+      } finally {
+        await pool.query('DELETE FROM offers WHERE id = $1', [specialOfferId]);
+      }
 
-      const badDateRes = await app.inject({
-        method: 'GET',
-        url: `/api/offers?opensFrom=${encodeURIComponent(opensTo)}&opensTo=${encodeURIComponent(opensFrom)}`,
-      });
-      expect(badDateRes.statusCode).toBe(400);
-      expect(ErrorBody.parse(badDateRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
-
-      for (const badPageUrl of ['/api/offers?page=0', '/api/offers?pageSize=101']) {
-        const badPageRes = await app.inject({ method: 'GET', url: badPageUrl });
-        expect(badPageRes.statusCode).toBe(400);
-        expect(ErrorBody.parse(badPageRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+      // Invalid filter ranges, enums, and pagination bounds
+      for (const badUrl of [
+        '/api/offers?minPriceCents=5000&maxPriceCents=1000',
+        `/api/offers?opensFrom=${encodeURIComponent(opensTo)}&opensTo=${encodeURIComponent(opensFrom)}`,
+        '/api/offers?page=0',
+        '/api/offers?pageSize=101',
+        '/api/offers?category=bogus',
+        '/api/offers?state=bogus',
+        '/api/offers?sort=bogus',
+        '/api/offers?minPriceCents=-1',
+      ]) {
+        const badRes = await app.inject({ method: 'GET', url: badUrl });
+        expect(badRes.statusCode).toBe(400);
+        expect(ErrorBody.parse(badRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
       }
 
       // Additional sort modes (opens_at_desc, price_asc) and pagination page=2 disjointness
@@ -284,7 +371,7 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
       const page1Ids = new Set(priceAscPage1.items.map((i) => i.id));
       expect(priceAscPage2.items.every((i) => !page1Ids.has(i.id))).toBe(true);
 
-      // Advance Clock by +6 minutes: +5m drop flips from upcoming to live without any DB write
+      // Advance Clock by +6 minutes: +5m drop flips from upcoming to live in both detail and list filters
       clock.advance(6 * 60_000);
       const afterAdvanceRes = await app.inject({
         method: 'GET',
@@ -293,7 +380,101 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
       expect(afterAdvanceRes.statusCode).toBe(200);
       const afterAdvanceBody = OfferDetailResponse.parse(afterAdvanceRes.json());
       expect(afterAdvanceBody.offer.dropState).toBe('live');
+
+      const liveListAfterAdvance = CatalogResponse.parse(
+        (
+          await app.inject({
+            method: 'GET',
+            url: `/api/offers?state=live&opensFrom=${encodeURIComponent(opensFrom)}&opensTo=${encodeURIComponent(opensTo)}`,
+          })
+        ).json(),
+      );
+      expect(liveListAfterAdvance.items.map((i) => i.id)).toEqual([fiveMinDrop.id]);
+
+      const upcomingListAfterAdvance = CatalogResponse.parse(
+        (
+          await app.inject({
+            method: 'GET',
+            url: `/api/offers?state=upcoming&opensFrom=${encodeURIComponent(opensFrom)}&opensTo=${encodeURIComponent(opensTo)}`,
+          })
+        ).json(),
+      );
+      expect(upcomingListAfterAdvance.items.some((i) => i.id === fiveMinDrop.id)).toBe(false);
     } finally {
+      await app.close();
+    }
+  });
+
+  it('matches deriveDropState and SQL CASE exactly at opensAt, endsAt, and sold-out ended boundaries', async () => {
+    const boundaryOpensAt = new Date('2026-08-01T10:00:00.000Z');
+    const boundaryEndsAt = new Date('2026-08-01T11:00:00.000Z');
+    const boundaryOfferId = randomUUID();
+    const gameId = (
+      await pool.query<{ id: string }>('SELECT id FROM games ORDER BY id ASC LIMIT 1')
+    ).rows[0]!.id;
+
+    let currentNow = new Date(boundaryOpensAt.getTime() - 1);
+    const clock: Clock = {
+      now: () => new Date(currentNow.getTime()),
+      offsetMs: () => 0,
+    };
+
+    const app = buildServer({
+      config: makeConfig(dbUrl),
+      pool,
+      clock,
+      version: '0.1.0',
+    });
+
+    try {
+      await pool.query(
+        `INSERT INTO offers (
+           id, game_id, title, description, category, price_cents, stock_type,
+           total_stock, available_count, reserved_count, sold_count,
+           per_player_limit, opens_at, ends_at, created_at
+         )
+         VALUES ($1, $2, 'Boundary Probe Offer', '', 'skin', 1000, 'pooled', 1, 1, 0, 0, 1, $3, $4, $3)`,
+        [boundaryOfferId, gameId, boundaryOpensAt, boundaryEndsAt],
+      );
+
+      const checkState = async (
+        expected: 'upcoming' | 'live' | 'sold_out' | 'ended',
+        availableCount: number,
+      ) => {
+        expect(
+          deriveDropState(
+            { opensAt: boundaryOpensAt, endsAt: boundaryEndsAt, availableCount },
+            currentNow,
+          ),
+        ).toBe(expected);
+
+        const listRes = await app.inject({
+          method: 'GET',
+          url: `/api/offers?q=${encodeURIComponent('Boundary Probe Offer')}&state=${expected}`,
+        });
+        const listBody = CatalogResponse.parse(listRes.json());
+        expect(listBody.items.map((i) => i.id)).toEqual([boundaryOfferId]);
+        expect(listBody.items[0]!.dropState).toBe(expected);
+      };
+
+      // 1ms before opensAt -> upcoming
+      await checkState('upcoming', 1);
+
+      // Exact opensAt -> live
+      currentNow = new Date(boundaryOpensAt.getTime());
+      await checkState('live', 1);
+
+      // Sold out while within window -> sold_out
+      await pool.query('UPDATE offers SET available_count = 0, sold_count = 1 WHERE id = $1', [
+        boundaryOfferId,
+      ]);
+      await checkState('sold_out', 0);
+
+      // Exact endsAt with available_count = 0 -> ended (ended takes precedence over sold_out)
+      currentNow = new Date(boundaryEndsAt.getTime());
+      await checkState('ended', 0);
+    } finally {
+      await pool.query('DELETE FROM offers WHERE id = $1', [boundaryOfferId]);
       await app.close();
     }
   });
@@ -308,15 +489,15 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
     });
 
     try {
-      // Find a pooled offer and a numbered offer with available units
+      // Find a pooled offer and a numbered offer with available units (deterministic order)
       const pooledRow = (
         await pool.query<{ id: string }>(
-          "SELECT id FROM offers WHERE stock_type = 'pooled' LIMIT 1",
+          "SELECT id FROM offers WHERE stock_type = 'pooled' ORDER BY id ASC LIMIT 1",
         )
       ).rows[0]!;
       const numberedRow = (
         await pool.query<{ id: string }>(
-          "SELECT id FROM offers WHERE stock_type = 'numbered' AND available_count >= 2 LIMIT 1",
+          "SELECT id FROM offers WHERE stock_type = 'numbered' AND available_count >= 2 ORDER BY id ASC LIMIT 1",
         )
       ).rows[0]!;
 
@@ -400,7 +581,7 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
           [numberedRow.id, p1Id],
         );
 
-        // Player1 sees serial #1 as reserved_by_me, #2 as sold, and myUsage populated
+        // Player1 sees serial #1 as reserved_by_me, #2 as sold, and accurate myUsage + remainingLimit
         const p1DetailRes = await app.inject({
           method: 'GET',
           url: `/api/offers/${numberedRow.id}`,
@@ -410,16 +591,35 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
         const p1Detail = OfferDetailResponse.parse(p1DetailRes.json());
         expect(p1Detail.units[0]).toEqual({ serial: 1, state: 'reserved_by_me' });
         expect(p1Detail.units[1]).toEqual({ serial: 2, state: 'sold' });
-        expect(p1Detail.myUsage).not.toBeNull();
-        expect(p1Detail.myUsage!.held).toBeGreaterThanOrEqual(1);
-        expect(p1Detail.myUsage!.purchased).toBeGreaterThanOrEqual(1);
+        expect(p1Detail.myUsage).toEqual({
+          held: 1,
+          purchased: 1,
+          remainingLimit: Math.max(0, p1Detail.offer.perPlayerLimit - 2),
+        });
         expect(p1DetailRes.body).not.toContain(reservedOrderId);
         expect(p1DetailRes.body).not.toContain(soldOrderId);
         expect(p1DetailRes.body).not.toContain(receiptId);
         expect(p1DetailRes.body).not.toContain('buyerId');
         expect(p1DetailRes.body).not.toContain('orderId');
 
-        // Player2 sees serial #1 as reserved_by_others and #2 as sold
+        // Verify remainingLimit clamps at 0 when held + purchased exceeds perPlayerLimit
+        await pool.query(
+          `UPDATE player_offer_usage SET held = $3, purchased = 1
+           WHERE offer_id = $1 AND player_id = $2`,
+          [numberedRow.id, p1Id, p1Detail.offer.perPlayerLimit],
+        );
+        const p1ClampedRes = await app.inject({
+          method: 'GET',
+          url: `/api/offers/${numberedRow.id}`,
+          cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+        });
+        expect(OfferDetailResponse.parse(p1ClampedRes.json()).myUsage).toEqual({
+          held: p1Detail.offer.perPlayerLimit,
+          purchased: 1,
+          remainingLimit: 0,
+        });
+
+        // Player2 sees serial #1 as reserved_by_others, #2 as sold, and zero usage with full limit
         const p2DetailRes = await app.inject({
           method: 'GET',
           url: `/api/offers/${numberedRow.id}`,
@@ -429,6 +629,11 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
         const p2Detail = OfferDetailResponse.parse(p2DetailRes.json());
         expect(p2Detail.units[0]).toEqual({ serial: 1, state: 'reserved_by_others' });
         expect(p2Detail.units[1]).toEqual({ serial: 2, state: 'sold' });
+        expect(p2Detail.myUsage).toEqual({
+          held: 0,
+          purchased: 0,
+          remainingLimit: p2Detail.offer.perPlayerLimit,
+        });
         expect(p2DetailRes.body).not.toContain(reservedOrderId);
         expect(p2DetailRes.body).not.toContain(soldOrderId);
         expect(p2DetailRes.body).not.toContain(p1Id);
