@@ -375,3 +375,383 @@ DB schema and seed, Clock control and `/__test/*` routes, auth/sessions, invento
 3. **Deviations** from this prompt, each with the reason.
 4. **Open issues / risks** for step 2.
 ````
+
+## Conversation: DropVault Step 2 Schema + Seed
+
+### Prompt 1
+````
+# Prompt — DropVault Step 2: Schema + Seed
+
+> Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the planning conversation.
+
+---
+
+You are implementing **step 2 (PostgreSQL schema + seed)** of **DropVault** in `/Users/admin/Projects/DropVault`. Step 1 (workspace skeleton, `pg` pool, migration runner, Docker stack, `AGENTS.md`) is already committed on `main`. Read `AGENTS.md` first and follow every rule in it.
+
+Your job in this step is the **initial database schema (`db/migrations/0001_init.sql`)**, the **scrypt password hashing helper**, the **idempotent relative-time seed (wired into API boot + `--reset` CLI)**, **shared domain enum definitions**, and **integration tests proving every DB constraint and cross-table invariant**. No HTTP domain routes (auth, catalog, reserve, webhooks, admin) yet.
+
+## 0. Ground rules for this task
+
+- **Minimal, scoped diff.** Touch only the files listed in this prompt. Do not implement Step 3+ endpoints, auth middleware, sweeper, or UI changes.
+- **No SQL `now()` or `Date.now()` in domain/seed code.** Read `const now = clock.now()` **once** at the start of seeding and pass all timestamps as SQL parameters.
+- **No slow work inside a DB transaction.** Compute all `scrypt` password hashes *before* opening the seed transaction. Batch inserts with `UNNEST` so the seed transaction finishes well within the pool's `statement_timeout=5000` and `idle_in_transaction_session_timeout=10000`.
+- **Every seeded offer must satisfy full cross-table invariants.** Do not fake `sold_out` counters without matching confirmed `orders`, `payments`, `player_offer_usage`, and (for numbered) `units`. Every seeded row must pass reconciliation with zero diffs.
+- **Verify before claiming.** Run every command in §8 and report real output.
+- **Stop when stuck.** If a check fails twice or a constraint conflicts with the design, stop and report.
+- **Real commit history.** Make small conventional commits as listed in §9. Do not squash, do not push.
+
+## 1. Shared domain enums (`packages/shared/src/index.ts`)
+
+Add `as const` objects + matching TypeScript types + `zod` schemas for the core database enums (keep existing `ErrorCode`, `ErrorBody`, `HealthResponse` unchanged):
+
+- `UserRole`: `'player' | 'admin'`
+- `Category`: `'currency_pack' | 'skin' | 'bundle' | 'battle_pass'`
+- `StockType`: `'pooled' | 'numbered'`
+- `DropState`: `'upcoming' | 'live' | 'sold_out' | 'ended'`
+- `UnitStatus`: `'available' | 'reserved' | 'sold'`
+- `OrderStatus`: `'reserved' | 'confirmed' | 'expired' | 'payment_failed'`
+- `PayStatus`: `'pending' | 'succeeded' | 'failed' | 'refund_pending' | 'refunded'`
+
+No route DTOs yet (those belong to Steps 3–4).
+
+## 2. Database schema (`db/migrations/0001_init.sql`)
+
+Remove `db/migrations/.gitkeep` and create `db/migrations/0001_init.sql` (applied once in a single transaction by the existing runner in `apps/api/src/db/migrate.ts`).
+
+Include the exact enums, tables, constraints, and indexes below:
+
+```sql
+CREATE TYPE user_role    AS ENUM ('player', 'admin');
+CREATE TYPE category     AS ENUM ('currency_pack', 'skin', 'bundle', 'battle_pass');
+CREATE TYPE stock_type   AS ENUM ('pooled', 'numbered');
+CREATE TYPE unit_status  AS ENUM ('available', 'reserved', 'sold');
+CREATE TYPE order_status AS ENUM ('reserved', 'confirmed', 'expired', 'payment_failed');
+CREATE TYPE pay_status   AS ENUM ('pending', 'succeeded', 'failed', 'refund_pending', 'refunded');
+
+CREATE TABLE users (
+  id uuid PRIMARY KEY,
+  username text UNIQUE NOT NULL,
+  display_name text NOT NULL,
+  password_hash text NOT NULL,              -- node:crypto scrypt, no native deps
+  role user_role NOT NULL DEFAULT 'player'
+);
+
+CREATE TABLE sessions (
+  token_hash bytea PRIMARY KEY,             -- sha256 of 32-byte random cookie value
+  user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  expires_at timestamptz NOT NULL
+);
+CREATE INDEX sessions_user_id_idx ON sessions (user_id);
+CREATE INDEX sessions_expires_at_idx ON sessions (expires_at);
+
+CREATE TABLE games (
+  id uuid PRIMARY KEY,
+  slug text UNIQUE NOT NULL,
+  name text NOT NULL
+);
+
+CREATE TABLE offers (
+  id uuid PRIMARY KEY,
+  game_id uuid NOT NULL REFERENCES games (id),
+  title text NOT NULL,
+  description text NOT NULL DEFAULT '',
+  category category NOT NULL,
+  price_cents int NOT NULL CHECK (price_cents > 0),
+  stock_type stock_type NOT NULL,
+  total_stock int NOT NULL CHECK (total_stock > 0),
+  available_count int NOT NULL CHECK (available_count >= 0),
+  reserved_count int NOT NULL DEFAULT 0 CHECK (reserved_count >= 0),
+  sold_count int NOT NULL DEFAULT 0 CHECK (sold_count >= 0),
+  per_player_limit int NOT NULL CHECK (per_player_limit >= 1),
+  opens_at timestamptz NOT NULL,
+  ends_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL,
+  CHECK (available_count + reserved_count + sold_count = total_stock),
+  CHECK (ends_at > opens_at)
+);
+CREATE INDEX offers_opens_at_idx ON offers (opens_at);
+CREATE INDEX offers_game_category_idx ON offers (game_id, category);
+CREATE INDEX offers_price_cents_idx ON offers (price_cents);
+
+CREATE TABLE orders (                       -- = reservation ledger
+  id uuid PRIMARY KEY,
+  offer_id uuid NOT NULL REFERENCES offers (id),
+  buyer_id uuid NOT NULL REFERENCES users (id),
+  recipient_id uuid NOT NULL REFERENCES users (id),
+  quantity int NOT NULL CHECK (quantity >= 1),
+  serials int[],                            -- immutable snapshot for history (numbered only)
+  amount_cents int NOT NULL CHECK (amount_cents > 0),
+  status order_status NOT NULL DEFAULT 'reserved',
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL,
+  confirmed_at timestamptz,
+  idempotency_key uuid NOT NULL,            -- from the Idempotency-Key header on reserve
+  receipt_id text UNIQUE,                   -- 'rcpt_' + base64url(16 random bytes), set on confirm
+  UNIQUE (buyer_id, idempotency_key),
+  CHECK (expires_at > created_at),
+  CHECK ((status = 'confirmed') = (receipt_id IS NOT NULL)),
+  CHECK ((status = 'confirmed') = (confirmed_at IS NOT NULL))
+);
+CREATE INDEX orders_due_idx ON orders (expires_at) WHERE status = 'reserved';
+CREATE INDEX orders_recipient_created_idx ON orders (recipient_id, created_at DESC);
+CREATE INDEX orders_buyer_created_idx ON orders (buyer_id, created_at DESC);
+CREATE INDEX orders_offer_created_idx ON orders (offer_id, created_at DESC);
+
+CREATE TABLE units (                        -- numbered stock only
+  offer_id uuid NOT NULL REFERENCES offers (id),
+  serial int NOT NULL CHECK (serial >= 1),
+  status unit_status NOT NULL DEFAULT 'available',
+  order_id uuid REFERENCES orders (id),
+  PRIMARY KEY (offer_id, serial),
+  CHECK ((status = 'available') = (order_id IS NULL))
+);
+CREATE INDEX units_order_id_idx ON units (order_id) WHERE order_id IS NOT NULL;
+CREATE INDEX units_available_idx ON units (offer_id, serial) WHERE status = 'available';
+
+CREATE TABLE player_offer_usage (
+  offer_id uuid NOT NULL REFERENCES offers (id),
+  player_id uuid NOT NULL REFERENCES users (id),
+  held int NOT NULL DEFAULT 0 CHECK (held >= 0),
+  purchased int NOT NULL DEFAULT 0 CHECK (purchased >= 0),
+  PRIMARY KEY (offer_id, player_id)
+);
+
+CREATE TABLE payments (
+  id uuid PRIMARY KEY,                      -- also the provider-side reference
+  order_id uuid UNIQUE NOT NULL REFERENCES orders (id),
+  amount_cents int NOT NULL CHECK (amount_cents > 0),
+  status pay_status NOT NULL DEFAULT 'pending',
+  refund_ref text,
+  created_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL
+);
+CREATE INDEX payments_refund_pending_idx ON payments (updated_at) WHERE status = 'refund_pending';
+
+CREATE TABLE webhook_events (
+  id bigserial PRIMARY KEY,
+  payment_id uuid REFERENCES payments (id),
+  provider_event_id text NOT NULL,
+  event_type text NOT NULL,
+  payload jsonb NOT NULL,
+  received_at timestamptz NOT NULL,
+  result text NOT NULL CHECK (
+    result IN ('applied', 'duplicate', 'ignored_stale', 'late_refund', 'unknown_payment')
+  )
+);
+CREATE INDEX webhook_events_payment_received_idx ON webhook_events (payment_id, received_at);
+
+CREATE TABLE gift_claims (
+  token_hash bytea PRIMARY KEY,             -- sha256 of 32-byte token; raw token only in the link
+  order_id uuid UNIQUE NOT NULL REFERENCES orders (id),
+  expires_at timestamptz NOT NULL,
+  claimed_at timestamptz
+);
+```
+
+Notes:
+- `orders` is created before `units` so `units.order_id REFERENCES orders (id)` works inline.
+- `drop_state` is derived at read time (`$now < opens_at` → `upcoming`, `$now >= ends_at` → `ended`, `available_count = 0` → `sold_out`, else `live`) — never stored as a column.
+
+## 3. Password hashing helper (`apps/api/src/auth/password.ts`)
+
+Use only `node:crypto` (`scrypt`, `randomBytes`, `timingSafeEqual`) — zero extra dependencies:
+
+- Format: `scrypt$<N>$<r>$<p>$<saltHex>$<hashHex>` with explicit defaults `N = 16384`, `r = 8`, `p = 1`, `keylen = 64`, 16-byte random salt.
+- Export `hashPassword(password: string): Promise<string>`.
+- Export `verifyPassword(password: string, stored: string): Promise<boolean>`:
+  - Parse and validate all 6 segments (reject invalid format, non-positive/unreasonable params, or length mismatch with `false` — never throw on malformed input).
+  - Re-derive with the stored `N/r/p/salt` and compare with `timingSafeEqual`.
+
+## 4. Seed module & CLI (`apps/api/src/db/seed.ts` + `apps/api/src/seed.ts`)
+
+Split cleanly into:
+1. `apps/api/src/db/seed.ts` — pure seed library `seedDatabase(pool, clock, options?)` used by both `main.ts` at boot and the CLI entrypoint.
+2. `apps/api/src/seed.ts` — thin CLI entrypoint (compiles to `apps/api/dist/seed.js`) supporting `--reset`.
+
+### Concurrency & idempotency rules
+
+- Use a dedicated advisory lock key (e.g. `const SEED_LOCK_KEY = '4815162343'`, distinct from `MIGRATION_LOCK_KEY = '4815162342'`) via `pg_advisory_xact_lock($1::bigint)` inside `withTransaction(pool, ...)`.
+- **Pre-compute all password hashes before acquiring a DB connection.**
+- **Default mode (`reset: false`):** inside the locked transaction, check `SELECT EXISTS (SELECT 1 FROM games) AS seeded`. If `true`, return `{ seeded: false, games: 0, offers: 0, units: 0, users: 0, orders: 0 }` without modifying anything.
+- **Reset mode (`reset: true`):**
+  - **Safety guard:** CLI must check `APP_ENV` and exit non-zero with a clear message if `APP_ENV === 'production'` and `--reset` is passed.
+  - Inside the locked transaction:
+    ```sql
+    TRUNCATE TABLE
+      gift_claims,
+      webhook_events,
+      payments,
+      player_offer_usage,
+      units,
+      orders,
+      offers,
+      games,
+      sessions,
+      users
+    CASCADE;
+    ```
+    Then insert the fresh seed dataset.
+- CLI (`apps/api/src/seed.ts`):
+  - Validate `DATABASE_URL` (required) and `APP_ENV` (default `'local'`; refuse `--reset` when `'production'`).
+  - Run `runMigrations(pool, migrationsDir, logger)` first (where `migrationsDir = path.resolve(import.meta.dirname, '../../../db/migrations')`), then `seedDatabase(pool, new SystemClock(), { reset, logger })`, log a summary line (counts only — never passwords), close pool, exit 0.
+  - Add npm scripts:
+    - `apps/api/package.json`: `"seed": "tsx --conditions=@dropvault/source --env-file-if-exists=../../.env src/seed.ts"`
+    - root `package.json`: `"seed": "pnpm --filter @dropvault/api seed"`
+
+### Seed dataset specification (all timestamps relative to a single `const now = clock.now()`)
+
+Make the data deterministic (fixed valid UUIDs for users and games; deterministic offer/unit generation with a fixed seeded PRNG or deterministic formulas—no `Math.random()`) so re-seeds are reproducible and easy to debug:
+
+1. **Users (6 accounts):**
+   - `admin` (`role: 'admin'`, display name `Vault Operator`, password `admin1234`)
+   - `player1` (`role: 'player'`, display name `Aria Vance`, password `player1234`)
+   - `player2` (`role: 'player'`, display name `Kai Mercer`, password `player1234`)
+   - `player3` (`role: 'player'`, display name `Nova Lin`, password `player1234`)
+   - `player4` (`role: 'player'`, display name `Rook Sterling`, password `player1234`)
+   - `player5` (`role: 'player'`, display name `Zara Kestrel`, password `player1234`)
+   - Export `SEED_ACCOUNTS` metadata (username, displayName, role — **not** hashes) if helpful for tests.
+
+2. **Games (3 games):**
+   - `aether-rift` — `Aether Rift`
+   - `iron-horizon` — `Iron Horizon`
+   - `neon-drifters` — `Neon Drifters`
+
+3. **Offers (150 total — 50 per game):**
+   - Cover all **4 categories** (`currency_pack`, `skin`, `bundle`, `battle_pass`) evenly across all 3 games.
+   - Mix both **`pooled`** (~105 offers, stock sizes from 25 to 5,000) and **`numbered`** (~45 offers, stock sizes from 10 to 300 — include at least one 300-serial legendary skin and several 25/50/100-serial drops; keep total seeded `units` rows around 2,500–4,500 so bulk insert stays fast < 250 ms).
+   - Varied `price_cents` spanning `$1.99` (`199`) to `$99.99` (`9999`) and varied `per_player_limit` (`1` to `5`).
+   - Realistic game-themed titles and concise descriptions (no "Offer #42" filler — combine game-specific themes, tiers, and item nouns so search and filters feel real).
+   - Cover all **4 derived drop states**:
+     - **Demo-opening `upcoming` drops (2 featured drops + ~22 other upcoming drops):**
+       - Featured Drop #1: `Aether Rift` — numbered `skin` (e.g., *Astral Blade — Founder's Edition*, 100 serials, `$24.99`, limit `2`), `opens_at = now + 5 min`, `ends_at = now + 24 hours`.
+       - Featured Drop #2: `Iron Horizon` — pooled `currency_pack` (e.g., *Titan Core 5,000 Vault Pack*, 2,500 units, `$49.99`, limit `3`), `opens_at = now + 15 min`, `ends_at = now + 24 hours`.
+       - Remaining ~22 `upcoming` offers staggered from `now + 30 min` through `now + 7 days` (varied hours/minutes so the combined date+time range filter has plenty of test cases).
+     - **`live` drops (~91 offers):**
+       - `opens_at` staggered between `now - 48 hours` and `now - 10 min`, `ends_at` between `now + 6 hours` and `now + 7 days`.
+       - `available_count = total_stock`, `reserved_count = 0`, `sold_count = 0`.
+       - **Do not** create orders on live drops, so `player1`–`player5` start with 0 usage and full purchase limits on every live/upcoming drop during a demo.
+     - **`sold_out` drops (15 offers — 5 per game, mix of pooled and numbered):**
+       - Live window (`opens_at = now - 6 hours`, `ends_at = now + 18 hours`), small `total_stock` (2–4 units, `per_player_limit = 5`).
+       - `available_count = 0`, `reserved_count = 0`, `sold_count = total_stock`.
+       - Back **every single sold unit** with consistent historical rows:
+         - Confirmed `orders` (buyer/recipient from `player1`–`player5`; include at least 1 gift order from `player1` to `player2` with a claimed `gift_claims` row so both buyer and recipient views have sample history), `created_at = opens_at + 5 min`, `expires_at = created_at + 7 min`, `confirmed_at = created_at + 1 min`, unique `receipt_id = 'rcpt_' + base64url(16 deterministic/random bytes)`, unique `idempotency_key`, and exact `serials` array for numbered offers (`NULL` for pooled).
+         - Matching `payments` (`status = 'succeeded'`, `amount_cents = order.amount_cents`) and 1 `webhook_events` row (`event_type = 'payment.succeeded'`, `result = 'applied'`).
+         - Matching `player_offer_usage` rows (`held = 0`, `purchased = sum of recipient's confirmed quantity on that offer`).
+         - Matching `units` rows (`status = 'sold'`, `order_id = order.id`) for numbered `sold_out` offers.
+     - **`ended` drops (20 offers):**
+       - `opens_at` between `now - 14 days` and `now - 4 days`, `ends_at` between `now - 3 days` and `now - 1 hour`.
+       - `available_count = total_stock`, `reserved_count = 0`, `sold_count = 0` (derives as `ended` because `now >= ends_at`).
+
+### Bulk insert performance
+
+Insert `offers`, `units`, `orders`, `payments`, `webhook_events`, `player_offer_usage`, and `gift_claims` using multi-row `UNNEST(...)` SQL statements (not one `INSERT` per row in a loop). Log the seed duration (`durationMs`) and counts on completion.
+
+## 5. Wire seed into API boot (`apps/api/src/main.ts`)
+
+Update `apps/api/src/main.ts` so boot order is:
+
+1. `loadConfig()`
+2. `createPool(config)`
+3. `buildServer({ config, pool, clock, version })`
+4. `await runMigrations(pool, migrationsDir, app.log)`
+5. `await seedDatabase(pool, clock, { logger: app.log })`
+6. `await app.listen({ host: '0.0.0.0', port: config.PORT })`
+
+Verify `Dockerfile` does not need changes (`apps/api/dist` and `db` are already copied, and `WORKDIR /app`). Note that inside the container the seed CLI path is `node apps/api/dist/seed.js --reset`.
+
+## 6. Update docs (`AGENTS.md`, `README.md`, `AI_LOG.md`)
+
+- `AGENTS.md`: replace the "coming in step 2" re-seed line with:
+  `- Re-seed: \`docker compose exec api node apps/api/dist/seed.js --reset\` (host: \`pnpm seed -- --reset\`)`
+- `README.md`: replace `"Test logins: added with the seed in step 2."` with a concise table of the seeded accounts (`admin`, `player1`–`player5`, passwords, roles) and the re-seed command.
+- `AI_LOG.md`: append this Step 2 prompt verbatim under a new section heading.
+
+## 7. Tests to add (`apps/api/test/`)
+
+1. **`password.test.ts`** (unit, no DB):
+   - `hashPassword` returns `scrypt$...` format with unique salt on repeated calls.
+   - `verifyPassword` returns `true` for the right password, `false` for a wrong password, and `false` (without throwing) for malformed/truncated stored strings.
+2. **`schema.int.test.ts`** (integration against a unique temporary database, skipping cleanly only if `DATABASE_URL` is unset, dropping temp DB in `afterAll` — follow the pattern in `migrate.int.test.ts`):
+   - Runs `runMigrations` against the real `db/migrations` directory.
+   - Verifies DB backstop constraints reject invalid writes with the expected PG error codes (`23514` check violation, `23505` unique violation):
+     - `offers`: broken counter sum (`available + reserved + sold != total_stock`), negative `available_count`, `ends_at <= opens_at`, `price_cents <= 0`.
+     - `units`: `available` with non-null `order_id`, `reserved` with null `order_id`, duplicate `(offer_id, serial)`.
+     - `orders`: `confirmed` with null `receipt_id`, `reserved` with non-null `receipt_id`, `confirmed` with null `confirmed_at`, `expires_at <= created_at`, duplicate `(buyer_id, idempotency_key)`.
+     - `player_offer_usage`: negative `held` or `purchased`.
+     - `payments`: duplicate `order_id`.
+     - `webhook_events`: invalid `result` value.
+3. **`seed.int.test.ts`** (integration against a unique temporary database with a fixed `FakeClock`):
+   - Runs `runMigrations` + `seedDatabase(testPool, fakeClock)`.
+   - Asserts:
+     - 6 users (`1` admin, `5` players) and `verifyPassword` succeeds for `admin` and `player1`.
+     - 3 games, 150 offers, all 4 categories present, both `pooled` and `numbered` present.
+     - Derived states at `fakeClock.now()`: `upcoming >= 20` (including exact drops opening at `+5 min` and `+15 min`), `live >= 80`, `sold_out === 15`, `ended === 20`.
+     - Full cross-table invariant reconciliation query passes with **0 violations** across all 150 offers:
+       - Every numbered offer has exact serials `1..total_stock`; pooled offers have 0 rows in `units`.
+       - Numbered `units` status counts match `offers.available_count / reserved_count / sold_count`.
+       - `offers.sold_count` matches `SUM(orders.quantity) WHERE status='confirmed'`; `offers.reserved_count` matches `SUM(orders.quantity) WHERE status='reserved'`.
+       - `SUM(player_offer_usage.purchased)` matches `offers.sold_count`; `SUM(player_offer_usage.held)` matches `offers.reserved_count`.
+       - Every confirmed order has a `succeeded` payment and at least one `webhook_events` row.
+   - Asserts idempotency: second `seedDatabase(testPool, fakeClock)` returns `{ seeded: false }` and leaves counts/timestamps unchanged.
+   - Asserts concurrent boot safety: on a second fresh temp DB (or after truncating), `Promise.all([seedDatabase(...), seedDatabase(...)])` both succeed — exactly one reports `seeded: true` and one reports `seeded: false`, with exact row counts.
+   - Asserts `--reset` (`seedDatabase(testPool, laterClock, { reset: true })`) resets data and shifts featured drop `opens_at` to `laterClock.now() + 5 min` and `+15 min` with 0 invariant violations.
+
+## 8. Verification (run all of it, report actual output)
+
+```bash
+# Static checks
+pnpm typecheck
+pnpm format:check
+pnpm build
+
+# Start stack fresh (wipe old pgdata volume once so boot migrations + seed run from scratch)
+docker compose down -v
+docker compose up --build -d --wait
+
+# Verify boot migrations + seed via psql
+docker compose exec -T postgres psql -U dropvault -d dropvault -c "SELECT version FROM schema_migrations;"
+docker compose exec -T postgres psql -U dropvault -d dropvault -c "SELECT (SELECT count(*) FROM users) AS users, (SELECT count(*) FROM games) AS games, (SELECT count(*) FROM offers) AS offers, (SELECT count(*) FROM units) AS units, (SELECT count(*) FROM orders) AS orders;"
+
+# Verify API restart is a seed no-op (logs should show already seeded)
+docker compose restart api
+docker compose logs --tail=30 api
+
+# Verify --reset CLI inside container and guard against APP_ENV=production
+docker compose exec api node apps/api/dist/seed.js --reset
+docker compose run --rm -e APP_ENV=production -e TEST_CONTROLS=false api node apps/api/dist/seed.js --reset  # must exit non-zero
+
+# Verify proof smoke test and all unit + integration tests
+docker compose --profile test run --rm proof-tests
+set -a && source .env && set +a && pnpm test
+
+# Hygiene
+git status --porcelain
+docker compose down
+```
+
+**Acceptance criteria:**
+- Every command above passes as annotated.
+- Seed completes well under 1 second (report measured `durationMs`).
+- `pnpm typecheck && pnpm test && pnpm format:check` all pass with zero skipped integration tests.
+- No files outside the scope of this prompt were modified.
+
+## 9. Commits (in this order, conventional messages, no squash, no push)
+
+1. `feat(shared): export core domain enum constants and zod schemas`
+2. `feat(db): add initial PostgreSQL schema migration 0001_init.sql`
+3. `feat(api): add scrypt password hashing helper`
+4. `feat(api): add idempotent relative-time seed, boot hook and --reset CLI`
+5. `test(api): add schema constraint and seed invariant integration tests`
+6. `docs: update AGENTS.md, README.md and AI_LOG.md for step 2`
+
+## 10. Explicitly out of scope (do not implement)
+
+`ControllableClock` and `/__test/*` routes, login/logout/session HTTP routes, catalog HTTP endpoints, reserve/checkout/release/sweeper/webhook/refund/gift-claim logic, mock payment provider endpoints, Mantine/web UI changes, verify skill files, `DECISIONS.md`.
+
+## 11. Final report format
+
+1. **Files created / modified**, grouped by area.
+2. **Commands run**, each with pass/fail and relevant output (including measured seed `durationMs` and DB row counts).
+3. **Deviations** from this prompt, each with the reason.
+4. **Open issues / risks** for step 3.
+````

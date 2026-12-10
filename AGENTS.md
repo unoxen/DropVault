@@ -30,7 +30,7 @@ DropVault is a limited-drop store for in-game offers. It supports pooled and num
 - Unit/integration tests: `pnpm test`
 - Format check: `pnpm format:check`
 - Proof tests (in compose): `docker compose --profile test run --rm proof-tests`
-- Re-seed: coming in step 2 (`docker compose exec api node dist/seed.js --reset`)
+- Re-seed: `docker compose exec api node apps/api/dist/seed.js --reset` (host: `pnpm seed -- --reset`)
 - Service logs: `docker compose logs -f api`
 
 ## 4. Non-Negotiable Invariants
