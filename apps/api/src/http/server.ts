@@ -2,12 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
+import fastifyCookie from '@fastify/cookie';
 import fastifyStatic from '@fastify/static';
 import { HealthResponse } from '@dropvault/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type pg from 'pg';
+import { registerSessionHook } from '../auth/middleware.js';
 import type { Clock } from '../clock.js';
 import type { AppConfig } from '../config.js';
+import { registerAuthRoutes } from '../routes/auth.js';
 import { registerErrorHandlers } from './errors.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -30,6 +33,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         'req.headers.authorization',
         'req.headers.cookie',
         'req.headers["x-test-token"]',
+        'res.headers["set-cookie"]',
         '*.password',
       ],
       ...(loggerStream
@@ -45,12 +49,20 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     },
   });
 
+  app.register(fastifyCookie);
+
   app.addHook('onSend', async (req, reply) => {
     reply.header('x-request-id', req.id);
-    if (req.url === '/api' || req.url.startsWith('/api/')) {
+    if (
+      (req.url === '/api' || req.url.startsWith('/api/')) &&
+      reply.getHeader('cache-control') === undefined
+    ) {
       reply.header('Cache-Control', 'no-store');
     }
   });
+
+  registerSessionHook(app, pool, clock);
+  registerAuthRoutes(app, { pool, clock, config });
 
   app.get('/api/health', async (req, reply) => {
     const serverTime = clock.now().toISOString();
