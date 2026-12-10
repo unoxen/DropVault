@@ -193,6 +193,24 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
     expect(spaRouteRes.headers['cache-control']).toBe('no-cache');
     expect(spaRouteRes.body).toContain('<div id="root">');
 
+    const giftSpaRes = await app.inject({
+      method: 'GET',
+      url: '/gift/some-token',
+      headers: { accept: 'text/html' },
+    });
+    expect(giftSpaRes.statusCode).toBe(200);
+    expect(giftSpaRes.headers['cache-control']).toBe('no-cache');
+    expect(giftSpaRes.headers['referrer-policy']).toBe('no-referrer');
+    expect(giftSpaRes.body).toContain('<div id="root">');
+
+    const nonGiftPluralRes = await app.inject({
+      method: 'GET',
+      url: '/gifts',
+      headers: { accept: 'text/html' },
+    });
+    expect(nonGiftPluralRes.statusCode).toBe(200);
+    expect(nonGiftPluralRes.headers['referrer-policy']).toBeUndefined();
+
     const apiNotFound = await app.inject({
       method: 'GET',
       url: '/api/missing',

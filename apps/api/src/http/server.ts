@@ -168,8 +168,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     });
 
     registerErrorHandlers(app, {
-      spaFallback: (_req, reply) => {
+      spaFallback: (req, reply) => {
         reply.header('Cache-Control', 'no-cache');
+        const pathname = req.url.split('?', 1)[0];
+        if (pathname === '/gift' || pathname?.startsWith('/gift/')) {
+          reply.header('Referrer-Policy', 'no-referrer');
+        }
         return reply.sendFile('index.html');
       },
     });
