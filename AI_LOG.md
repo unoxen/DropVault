@@ -2707,3 +2707,12 @@ Address proposed fixes and add missing test cases
 
 After each fix and a new test case run /test-audit st-audit to make sure no new issue comes up.
 ````
+
+
+### Prompt 3
+````
+/goal 
+Address proposed fixes and add missing test cases
+
+After each fix and a new test case run /test-audit st-audit to make sure no new issue comes up.
+````
