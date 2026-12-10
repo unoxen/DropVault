@@ -226,9 +226,13 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
       },
     });
 
+    const emptyPool = {
+      query: async () => ({ rows: [] }),
+    } as unknown as pg.Pool;
+
     const app = buildServer({
       config: makeConfig({ LOG_LEVEL: 'info' }),
-      pool: failingPool,
+      pool: emptyPool,
       clock: new FixedClock(new Date('2026-07-01T10:20:30.000Z')),
       version: '0.1.0',
       loggerStream,

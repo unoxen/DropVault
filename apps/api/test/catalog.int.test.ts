@@ -1,0 +1,384 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import {
+  CatalogResponse,
+  ErrorBody,
+  ErrorCode,
+  GamesResponse,
+  OfferDetailResponse,
+} from '@dropvault/shared';
+import pg from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { SESSION_COOKIE_NAME } from '../src/auth/sessions.js';
+import { ControllableClock, type Clock } from '../src/clock.js';
+import type { AppConfig } from '../src/config.js';
+import { runMigrations } from '../src/db/migrate.js';
+import { createPool } from '../src/db/pool.js';
+import { seedDatabase } from '../src/db/seed.js';
+import { buildServer } from '../src/http/server.js';
+
+const databaseUrl = process.env.DATABASE_URL;
+const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
+
+if (!databaseUrl && requireDb) {
+  throw new Error('catalog.int.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true');
+}
+
+class FixedControllableClock implements Clock {
+  private _offsetMs = 0;
+
+  constructor(private readonly baseTime: Date) {}
+
+  now(): Date {
+    return new Date(this.baseTime.getTime() + this._offsetMs);
+  }
+
+  offsetMs(): number {
+    return this._offsetMs;
+  }
+
+  advance(ms: number): void {
+    this._offsetMs += ms;
+  }
+
+  reset(): void {
+    this._offsetMs = 0;
+  }
+}
+
+function makeConfig(dbUrl: string): AppConfig {
+  return {
+    APP_ENV: 'local',
+    PORT: 3000,
+    DATABASE_URL: dbUrl,
+    DB_POOL_MAX: 5,
+    LOG_LEVEL: 'silent',
+    PUBLIC_APP_URL: 'http://localhost:5173',
+    WEBHOOK_SECRET: 'a'.repeat(32),
+    PROVIDER_API_KEY: 'b'.repeat(32),
+    TEST_CONTROLS: true,
+    TEST_CONTROL_TOKEN: 'c'.repeat(32),
+    RESERVATION_TTL_SECONDS: 420,
+    GIFT_CLAIM_TTL_HOURS: 72,
+    SESSION_TTL_HOURS: 24,
+  };
+}
+
+function extractSessionCookie(setCookie: string | string[] | undefined): string {
+  const cookieStr = Array.isArray(setCookie) ? setCookie[0]! : String(setCookie);
+  return cookieStr.split(';')[0]!.split('=')[1]!;
+}
+
+describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
+  const suffix = randomUUID().replace(/-/g, '');
+  const dbName = `dropvault_catalog_${suffix}`;
+  const migrationsDir = path.resolve(import.meta.dirname, '../../../db/migrations');
+  const baseNow = new Date('2026-06-01T12:00:00.000Z');
+  let adminPool: pg.Pool;
+  let pool: pg.Pool;
+  let dbUrl: string;
+
+  beforeAll(async () => {
+    adminPool = new pg.Pool({ connectionString: databaseUrl });
+    await adminPool.query(`CREATE DATABASE "${dbName}"`);
+    const url = new URL(databaseUrl!);
+    url.pathname = `/${dbName}`;
+    dbUrl = url.toString();
+
+    pool = createPool({ DATABASE_URL: dbUrl, DB_POOL_MAX: 5 });
+    await runMigrations(pool, migrationsDir);
+    await seedDatabase(pool, new FixedControllableClock(baseNow));
+  });
+
+  afterAll(async () => {
+    await pool?.end().catch(() => {});
+    if (adminPool) {
+      await adminPool.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => {});
+      await adminPool.end().catch(() => {});
+    }
+  });
+
+  it('returns 3 games and 4 categories with public max-age=300 cache header', async () => {
+    const app = buildServer({
+      config: makeConfig(dbUrl),
+      pool,
+      clock: new FixedControllableClock(baseNow),
+      version: '0.1.0',
+    });
+
+    try {
+      const res = await app.inject({ method: 'GET', url: '/api/games' });
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['cache-control']).toBe('public, max-age=300');
+
+      const parsed = GamesResponse.parse(res.json());
+      expect(parsed.games).toHaveLength(3);
+      expect(parsed.categories).toHaveLength(4);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('lists all 150 seeded offers and supports multi-select, range, search, combined filters, and Clock state flips', async () => {
+    const clock = new FixedControllableClock(baseNow);
+    const app = buildServer({
+      config: makeConfig(dbUrl),
+      pool,
+      clock,
+      version: '0.1.0',
+    });
+
+    try {
+      // Unfiltered
+      const allRes = await app.inject({ method: 'GET', url: '/api/offers' });
+      expect(allRes.statusCode).toBe(200);
+      expect(allRes.headers['cache-control']).toBe('no-store');
+      const allBody = CatalogResponse.parse(allRes.json());
+      expect(allBody.total).toBe(150);
+      expect(allBody.items).toHaveLength(24);
+      expect(allBody.serverTime).toBe(baseNow.toISOString());
+
+      // Multi-select game: comma-separated vs repeated
+      const commaGameRes = await app.inject({
+        method: 'GET',
+        url: '/api/offers?game=aether-rift,iron-horizon&pageSize=100',
+      });
+      expect(commaGameRes.statusCode).toBe(200);
+      const commaGameBody = CatalogResponse.parse(commaGameRes.json());
+      expect(commaGameBody.total).toBe(100);
+      expect(
+        commaGameBody.items.every(
+          (i) => i.gameSlug === 'aether-rift' || i.gameSlug === 'iron-horizon',
+        ),
+      ).toBe(true);
+
+      const repeatedGameRes = await app.inject({
+        method: 'GET',
+        url: '/api/offers?game=aether-rift&game=iron-horizon',
+      });
+      expect(repeatedGameRes.statusCode).toBe(200);
+      expect(CatalogResponse.parse(repeatedGameRes.json()).total).toBe(100);
+
+      // Category + price range + sort
+      const skinRes = await app.inject({
+        method: 'GET',
+        url: '/api/offers?category=skin&minPriceCents=1000&maxPriceCents=5000&sort=price_desc&pageSize=100',
+      });
+      expect(skinRes.statusCode).toBe(200);
+      const skinBody = CatalogResponse.parse(skinRes.json());
+      expect(skinBody.total).toBeGreaterThan(0);
+      for (let i = 0; i < skinBody.items.length; i++) {
+        const item = skinBody.items[i]!;
+        expect(item.category).toBe('skin');
+        expect(item.priceCents).toBeGreaterThanOrEqual(1000);
+        expect(item.priceCents).toBeLessThanOrEqual(5000);
+        if (i > 0) {
+          expect(item.priceCents).toBeLessThanOrEqual(skinBody.items[i - 1]!.priceCents);
+        }
+      }
+
+      // State filters
+      const upcomingRes = await app.inject({
+        method: 'GET',
+        url: '/api/offers?state=upcoming&pageSize=100',
+      });
+      const upcomingBody = CatalogResponse.parse(upcomingRes.json());
+      expect(upcomingBody.total).toBeGreaterThan(0);
+      expect(upcomingBody.items.every((i) => i.dropState === 'upcoming')).toBe(true);
+
+      const liveSoldOutRes = await app.inject({
+        method: 'GET',
+        url: '/api/offers?state=live,sold_out&pageSize=100',
+      });
+      const liveSoldOutBody = CatalogResponse.parse(liveSoldOutRes.json());
+      expect(liveSoldOutBody.total).toBeGreaterThan(0);
+      expect(
+        liveSoldOutBody.items.every((i) => i.dropState === 'live' || i.dropState === 'sold_out'),
+      ).toBe(true);
+
+      // opensFrom / opensTo narrowing to +5m and +15m featured drops
+      const opensFrom = new Date(baseNow.getTime() + 4 * 60_000).toISOString();
+      const opensTo = new Date(baseNow.getTime() + 16 * 60_000).toISOString();
+      const windowRes = await app.inject({
+        method: 'GET',
+        url: `/api/offers?opensFrom=${encodeURIComponent(opensFrom)}&opensTo=${encodeURIComponent(opensTo)}&sort=opens_at_asc`,
+      });
+      const windowBody = CatalogResponse.parse(windowRes.json());
+      expect(windowBody.total).toBe(2);
+      expect(windowBody.items.every((i) => i.dropState === 'upcoming')).toBe(true);
+      const fiveMinDrop = windowBody.items[0]!;
+
+      // Combined filter
+      const combinedRes = await app.inject({
+        method: 'GET',
+        url: `/api/offers?game=${fiveMinDrop.gameSlug}&category=${fiveMinDrop.category}&state=upcoming&minPriceCents=${fiveMinDrop.priceCents}&opensFrom=${encodeURIComponent(opensFrom)}&opensTo=${encodeURIComponent(opensTo)}`,
+      });
+      const combinedBody = CatalogResponse.parse(combinedRes.json());
+      expect(combinedBody.total).toBe(1);
+      expect(combinedBody.items[0]!.id).toBe(fiveMinDrop.id);
+
+      // Search q including special LIKE metacharacters % and _ safely escaped
+      const qMatchRes = await app.inject({
+        method: 'GET',
+        url: `/api/offers?q=${encodeURIComponent(fiveMinDrop.title.slice(0, 12))}`,
+      });
+      const qMatchBody = CatalogResponse.parse(qMatchRes.json());
+      expect(qMatchBody.items.some((i) => i.id === fiveMinDrop.id)).toBe(true);
+
+      const qWildcardRes = await app.inject({
+        method: 'GET',
+        url: '/api/offers?q=%25_%25',
+      });
+      expect(qWildcardRes.statusCode).toBe(200);
+      expect(CatalogResponse.parse(qWildcardRes.json()).total).toBe(0);
+
+      // Invalid filter ranges
+      const badPriceRes = await app.inject({
+        method: 'GET',
+        url: '/api/offers?minPriceCents=5000&maxPriceCents=1000',
+      });
+      expect(badPriceRes.statusCode).toBe(400);
+      expect(ErrorBody.parse(badPriceRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+
+      const badDateRes = await app.inject({
+        method: 'GET',
+        url: `/api/offers?opensFrom=${encodeURIComponent(opensTo)}&opensTo=${encodeURIComponent(opensFrom)}`,
+      });
+      expect(badDateRes.statusCode).toBe(400);
+      expect(ErrorBody.parse(badDateRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+
+      // Advance Clock by +6 minutes: +5m drop flips from upcoming to live without any DB write
+      clock.advance(6 * 60_000);
+      const afterAdvanceRes = await app.inject({
+        method: 'GET',
+        url: `/api/offers/${fiveMinDrop.id}`,
+      });
+      expect(afterAdvanceRes.statusCode).toBe(200);
+      const afterAdvanceBody = OfferDetailResponse.parse(afterAdvanceRes.json());
+      expect(afterAdvanceBody.offer.dropState).toBe('live');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('projects viewer-safe numbered unit states, myUsage, and validates offer detail params', async () => {
+    const clock = new ControllableClock();
+    const app = buildServer({
+      config: makeConfig(dbUrl),
+      pool,
+      clock,
+      version: '0.1.0',
+    });
+
+    try {
+      // Find a pooled offer and a numbered offer with available units
+      const pooledRow = (
+        await pool.query<{ id: string }>(
+          "SELECT id FROM offers WHERE stock_type = 'pooled' LIMIT 1",
+        )
+      ).rows[0]!;
+      const numberedRow = (
+        await pool.query<{ id: string }>(
+          "SELECT id FROM offers WHERE stock_type = 'numbered' AND available_count >= 2 LIMIT 1",
+        )
+      ).rows[0]!;
+
+      // Pooled offer has units: []
+      const pooledRes = await app.inject({ method: 'GET', url: `/api/offers/${pooledRow.id}` });
+      expect(pooledRes.statusCode).toBe(200);
+      const pooledBody = OfferDetailResponse.parse(pooledRes.json());
+      expect(pooledBody.units).toEqual([]);
+      expect(pooledBody.myUsage).toBeNull();
+
+      // Login as player1 and player2
+      const p1Login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'player1', password: 'player1234' },
+      });
+      const p1Cookie = extractSessionCookie(p1Login.headers['set-cookie']);
+      const p1Id = p1Login.json().user.id as string;
+
+      const p2Login = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'player2', password: 'player1234' },
+      });
+      const p2Cookie = extractSessionCookie(p2Login.headers['set-cookie']);
+
+      // Reserve serial #1 for player1 directly in DB to verify unit state projection & zero leakage
+      const orderId = randomUUID();
+      const now = clock.now();
+      await pool.query(
+        `INSERT INTO orders (
+           id, offer_id, buyer_id, recipient_id, quantity, serials,
+           amount_cents, status, expires_at, created_at, idempotency_key
+         )
+         VALUES ($1, $2, $3, $3, 1, ARRAY[1], 1000, 'reserved', $4, $5, $6)`,
+        [orderId, numberedRow.id, p1Id, new Date(now.getTime() + 420_000), now, randomUUID()],
+      );
+      await pool.query(
+        `UPDATE units SET status = 'reserved', order_id = $1
+         WHERE offer_id = $2 AND serial = 1`,
+        [orderId, numberedRow.id],
+      );
+      await pool.query(
+        `INSERT INTO player_offer_usage (offer_id, player_id, held, purchased)
+         VALUES ($1, $2, 1, 0)
+         ON CONFLICT (offer_id, player_id) DO UPDATE SET held = player_offer_usage.held + 1`,
+        [numberedRow.id, p1Id],
+      );
+
+      // Player1 sees serial #1 as reserved_by_me and myUsage populated
+      const p1DetailRes = await app.inject({
+        method: 'GET',
+        url: `/api/offers/${numberedRow.id}`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+      });
+      expect(p1DetailRes.statusCode).toBe(200);
+      const p1Detail = OfferDetailResponse.parse(p1DetailRes.json());
+      expect(p1Detail.units[0]).toEqual({ serial: 1, state: 'reserved_by_me' });
+      expect(p1Detail.myUsage).not.toBeNull();
+      expect(p1Detail.myUsage!.held).toBeGreaterThanOrEqual(1);
+      expect(p1DetailRes.body).not.toContain(orderId);
+      expect(p1DetailRes.body).not.toContain('buyerId');
+      expect(p1DetailRes.body).not.toContain('orderId');
+
+      // Player2 sees serial #1 as reserved_by_others
+      const p2DetailRes = await app.inject({
+        method: 'GET',
+        url: `/api/offers/${numberedRow.id}`,
+        cookies: { [SESSION_COOKIE_NAME]: p2Cookie },
+      });
+      expect(p2DetailRes.statusCode).toBe(200);
+      const p2Detail = OfferDetailResponse.parse(p2DetailRes.json());
+      expect(p2Detail.units[0]).toEqual({ serial: 1, state: 'reserved_by_others' });
+      expect(p2DetailRes.body).not.toContain(orderId);
+      expect(p2DetailRes.body).not.toContain(p1Id);
+
+      // Anonymous sees serial #1 as reserved_by_others and myUsage: null
+      const anonDetailRes = await app.inject({
+        method: 'GET',
+        url: `/api/offers/${numberedRow.id}`,
+      });
+      expect(anonDetailRes.statusCode).toBe(200);
+      const anonDetail = OfferDetailResponse.parse(anonDetailRes.json());
+      expect(anonDetail.units[0]).toEqual({ serial: 1, state: 'reserved_by_others' });
+      expect(anonDetail.myUsage).toBeNull();
+
+      // Invalid UUID and unknown UUID
+      const badUuid = await app.inject({ method: 'GET', url: '/api/offers/not-a-uuid' });
+      expect(badUuid.statusCode).toBe(400);
+      expect(ErrorBody.parse(badUuid.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+
+      const missingUuid = await app.inject({
+        method: 'GET',
+        url: `/api/offers/${randomUUID()}`,
+      });
+      expect(missingUuid.statusCode).toBe(404);
+      expect(ErrorBody.parse(missingUuid.json()).code).toBe(ErrorCode.NOT_FOUND);
+    } finally {
+      await app.close();
+    }
+  });
+});
