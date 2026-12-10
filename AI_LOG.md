@@ -2842,3 +2842,427 @@ git status --porcelain
 
 When you finish implementation, validate it with using /test-audit 
 ````
+
+
+## DropVault Step 6 Proof Tests, Reporter, scripts/verify.sh And Verify Skills
+
+### Prompt 1
+````
+/goal 
+# Prompt — DropVault Step 6: Proof Tests, Reporter, `scripts/verify.sh` & Verify Skills
+
+> Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the planning conversation.
+
+---
+
+You are implementing **step 6 (proof tests, custom reporter, `scripts/verify.sh`, and verify skills)** of **DropVault** in `/Users/admin/Projects/DropVault`. Steps 1–5 + hardening (workspace, Docker stack, Postgres schema/seed, API core, inventory/checkout/sweeper/webhooks/refunds/orders/gifts/admin/test-controls, and `apps/payments-mock`) are already committed on `main` (`27c04d9`). Read `AGENTS.md` first and follow every rule in it.
+
+Your job in this step is to prove the core DropVault engineering KPIs deterministically against the live `docker compose` stack before building the web UI in Steps 7–8:
+1. Update `tests/proof/src/env.ts`, `tests/proof/vitest.config.ts`, `compose.yaml`, and `.prettierignore` to support `PROVIDER_API_KEY`, `PROOF_REPEAT`, `PROOF_REPORT_PATH`, `globalSetup` clock reset, and the custom proof reporter.
+2. Build a typed black-box HTTP client (`tests/proof/src/client.ts`) and structured KPI report metadata helper (`tests/proof/src/report-meta.ts`) using Node 24's built-in `fetch` and `@dropvault/shared` zod DTOs.
+3. Implement the four sequential black-box proof test files (`01` → `04`) alongside the existing `00-smoke.proof.ts`:
+   - `tests/proof/01-no-oversell-pooled.proof.ts` (KPI 1: 500 parallel reserve-and-pay attempts on 50 pooled units)
+   - `tests/proof/02-serial-and-limit.proof.ts` (KPI 2a: 50 parallel attempts on serial `#7`; KPI 2b: first-time player 20+20 parallel reserves against limit 2 + second player same-`Idempotency-Key` race)
+   - `tests/proof/03-webhook-correctness.proof.ts` (KPI 3: 3× `payment.succeeded` including an exact parallel redelivery pair + late `payment.failed` + tampered-signature `401`)
+   - `tests/proof/04-expiry.proof.ts` (KPI 4: unpaid reservation expires via controlled clock with zero real waiting, stock returns, another player reserves, late checkout rejected, clock always reset in `afterAll`)
+4. Implement the custom Vitest reporter (`tests/proof/src/reporter.ts`) that writes `proof-report.json` and prints the compact pass/fail KPI table with stock numbers (`total/avail/res/sold`) and `clockOffsetMs(after)`.
+5. Create `scripts/verify.sh` (executable) and the two verify skill files:
+   - `.agents/skills/verify-dropvault/SKILL.md` (the primary skill)
+   - `.claude/skills/verify-dropvault/SKILL.md` (reference-only pointer to `.agents/skills/verify-dropvault/SKILL.md`)
+6. Update `AGENTS.md` to remove the `(added in step 6)` notes and include `./scripts/verify.sh` in Commands.
+7. Rebuild the Docker image and run the full verification checklist (§9): `./scripts/verify.sh` twice in a row, `PROOF_REPEAT=5 ./scripts/verify.sh`, forced-failure clock-reset verification on Test #4, and `pnpm typecheck && pnpm test && pnpm format:check`.
+
+No `apps/web` UI work (Steps 7–8) and no `DECISIONS.md` / full `README.md` rewrite (Step 9) in this step.
+
+---
+
+## 0. Ground rules for this task
+
+- **Minimal, scoped diff.** Touch only `tests/proof/`, `scripts/verify.sh`, `.agents/skills/verify-dropvault/SKILL.md`, `.claude/skills/verify-dropvault/SKILL.md`, `compose.yaml` (one `PROOF_REPEAT` env line on `proof-tests`), `.prettierignore`, `AGENTS.md`, and `AI_LOG.md`. Do **not** modify `apps/api`, `apps/payments-mock`, `apps/web`, or `packages/shared` unless a proof test uncovers a real defect in the backend — and if it does, fix the real root cause cleanly in its own commit (never weaken a proof assertion!).
+- **Black-box HTTP only.** Proof tests talk exclusively over HTTP to `API_URL` (`http://api:3000` in compose) and `PAYMENTS_URL` (`http://payments-mock:4000` in compose). Never import `pg` or touch Postgres directly from `tests/proof`.
+- **Zero 5xx tolerance.** Every concurrency test must explicitly assert that **zero** responses have HTTP status `>= 500` (a `503 SERVER_BUSY` MUST fail the test).
+- **Zero sleeps, zero DB resets.** Never use `setTimeout` / sleep loops to wait for expiry or webhooks. Use `POST /__test/clock/advance` (which runs `sweepNow()` synchronously) and `POST /simulate` with `mode: 'sync'`. Each test creates its own uniquely titled drop and ephemeral players (`POST /__test/players`), so the suite is re-runnable any number of times against a live database.
+- **No extra dependencies.** Node 24's built-in `fetch`, `node:crypto`, `node:fs`, `node:path`, `@dropvault/shared`, `zod`, and `vitest` (`3.2.7`) are already installed in `tests/proof`. Do not add new packages or touch `pnpm-lock.yaml`.
+- **Container filesystem permissions.** Look at `Dockerfile`: `USER node` runs with `WORKDIR /app`, where `/app` is owned by `root` and `/app/tests/proof` is owned by `node:node`. Because `command: ['pnpm', '--filter', '@dropvault/proof-tests', 'test']` sets `cwd = /app/tests/proof`, writing `proof-report.json` relative to `process.cwd()` (`/app/tests/proof/proof-report.json`) is writable as `USER node` — do **not** hardcode `/app/proof-report.json` (would `EACCES`).
+- **Verify before claiming.** Read existing files in `tests/proof/`, `packages/shared/src/index.ts`, `apps/api/src/routes/`, and `apps/payments-mock/src/routes/api.ts` first, run every verification command in §9, and report actual observed outputs.
+- **Stop when stuck.** If the same failure occurs twice, stop and report.
+- **Real commit history.** Make small conventional commits as listed in §10. Do not squash, do not push.
+
+---
+
+## 1. Environment, Vitest Config & Global Setup
+
+### 1.1 `tests/proof/src/env.ts`
+Extend the existing `ProofEnvSchema` with strict `zod` validation (keep secret values out of error messages):
+- `API_URL`: `z.string().url().default('http://localhost:8080')`
+- `PAYMENTS_URL`: `z.string().url().default('http://localhost:4000')`
+- `TEST_CONTROL_TOKEN`: `z.string().min(32)`
+- `PROVIDER_API_KEY`: `z.string().min(32)`
+- `PROOF_REPEAT`: `z.coerce.number().int().min(1).max(20).default(1)`
+- `PROOF_REPORT_PATH`: `z.preprocess((v) => (v === '' ? undefined : v), z.string().min(1).optional())`
+- `ADMIN_USERNAME`: `z.string().min(1).default('admin')`
+- `ADMIN_PASSWORD`: `z.string().min(1).default('admin1234')` (matches seeded admin in `apps/api/src/db/seed.ts`)
+
+### 1.2 `tests/proof/src/global-setup.ts`
+Export `async function setup(): Promise<() => Promise<void>>`:
+- Load env via `loadProofEnv()`.
+- Call `POST ${env.API_URL}/__test/clock/reset` with header `x-test-token: env.TEST_CONTROL_TOKEN`. Assert `200` and `offsetMs === 0`. (Guarantees a clean clock at suite start even if an earlier run crashed mid-Test #4.)
+- Return a teardown function that performs a best-effort `POST ${env.API_URL}/__test/clock/reset` safety net (logging to `stderr` if unreachable without masking test results).
+
+### 1.3 `tests/proof/vitest.config.ts`
+Update `tests/proof/vitest.config.ts`:
+- Load root `.env` if `!process.env.TEST_CONTROL_TOKEN || !process.env.PROVIDER_API_KEY` (same `process.loadEnvFile` pattern already in the file).
+- Import `ProofReporter` directly from `./src/reporter.js` and pass `reporters: ['default', new ProofReporter()]`! (Importing the reporter directly in `vitest.config.ts` ensures Vite bundles it cleanly in both host dev and the `NODE_ENV=production` Docker runtime image without needing Node to load a raw `.ts` file.)
+- Keep `fileParallelism: false`, `include: ['**/*.proof.ts']`, and `FilenameSequencer` (deterministic `00` → `01` → `02` → `03` → `04` order).
+- Add `globalSetup: ['./src/global-setup.ts']`.
+- Scale `testTimeout` by `PROOF_REPEAT`: e.g. `const repeat = Math.max(1, Number(process.env.PROOF_REPEAT ?? 1) || 1);` → `testTimeout: 60_000 * repeat`, `hookTimeout: 30_000`.
+
+### 1.4 `compose.yaml` & `.prettierignore`
+- In `compose.yaml`, under `services.proof-tests.environment`, add:
+  ```yaml
+  PROOF_REPEAT: ${PROOF_REPEAT:-1}
+  ```
+- In `.prettierignore`, add `proof-report.json` so running proof tests on the host never breaks `pnpm format:check`. (`.gitignore` already ignores `proof-report.json`.)
+
+---
+
+## 2. Typed Black-Box HTTP Client (`tests/proof/src/client.ts`)
+
+Build clean, cohesive black-box helpers over Node 24's built-in `fetch` and `@dropvault/shared` schemas. Strip trailing slashes from `API_URL` and `PAYMENTS_URL`.
+
+Required types and helpers:
+- `HttpResponse<T>`: `{ status: number; headers: Headers; body: T; rawText: string }`.
+- `assertNo5xx(res: { status: number; rawText?: string }, context: string): void` — throws a descriptive error if `res.status >= 500`.
+- `extractSessionCookie(res: Response): string` — extracts `dv_session=<value>` from `set-cookie` header (`res.headers.getSetCookie()` in Node 24).
+- `createProofClients(env: ProofEnv)` returning `{ api, payments }`:
+  - `api`:
+    - `health(): Promise<HealthResponse>` — `GET /api/health`, asserts `200`, validates with `HealthResponse.parse`.
+    - `getFirstGame(): Promise<GameDto>` — `GET /api/games`, asserts `200`, validates with `GamesResponse.parse`, asserts `games.length > 0`, returns `games[0]!`.
+    - `loginAdmin(): Promise<AdminClient>` — `POST /api/auth/login` with `{ username: env.ADMIN_USERNAME, password: env.ADMIN_PASSWORD }`, asserts `200`, validates `AuthResponse`, captures `dv_session=...` cookie, returns `AdminClient`.
+    - `test`:
+      - `clock(): Promise<TestClockResponse>` — `GET /__test/clock` with `x-test-token`.
+      - `advanceClock(ms: number): Promise<TestClockAdvanceResponse>` — `POST /__test/clock/advance` with `{ ms }`.
+      - `resetClock(): Promise<TestClockResponse>` — `POST /__test/clock/reset`.
+      - `createPlayers(count: number, prefix?: string): Promise<PlayerClient[]>` — `POST /__test/players` with `{ count, prefix }`, validates `TestCreatePlayersResponse`, maps each `TestCreatedPlayerDto` to a `PlayerClient`.
+      - `invariants(offerId: string): Promise<OfferInvariantsResponse>` — `GET /__test/invariants/:offerId`, validates `OfferInvariantsResponse`.
+  - `AdminClient`:
+    - `createDrop(input: CreateOfferRequest): Promise<OfferSummaryDto>` — `POST /api/admin/offers` with admin cookie, asserts `201`, validates `OfferSummaryDto`.
+    - `stock(offerId: string): Promise<OfferStockResponse>` — `GET /api/admin/offers/:id/stock`, asserts `200`, validates `OfferStockResponse`.
+    - `orders(query?: { offerId?: string; status?: OrderStatus; paymentStatus?: PayStatus; page?: number; pageSize?: number }): Promise<AdminOrdersResponse>` — `GET /api/admin/orders?...`, asserts `200`, validates `AdminOrdersResponse`.
+  - `PlayerClient` (`id`, `username`, `displayName`, `cookie`):
+    - `reserve(offerId: string, body: ReserveOfferRequest, options?: { idempotencyKey?: string }): Promise<ReserveAttemptResult>`
+      - Sends `POST /api/offers/:id/reserve` with `cookie`, `content-type: application/json`, and `idempotency-key: options?.idempotencyKey ?? randomUUID()`.
+      - Returns a discriminated result:
+        - On `200` or `201`: `{ ok: true, status: 200 | 201, data: ReserveOrderResponse }`
+        - Otherwise: `{ ok: false, status, error: ErrorBody | null, rawText }`
+    - `checkout(orderId: string): Promise<CheckoutAttemptResult>`
+      - Sends `POST /api/orders/:id/checkout` with `cookie`.
+      - On `200` or `201`: `{ ok: true, status: 200 | 201, data: CheckoutResponse }`
+      - Otherwise: `{ ok: false, status, error: ErrorBody | null, rawText }`
+    - `getOffer(offerId: string): Promise<OfferDetailResponse>` — `GET /api/offers/:id` with `cookie`, asserts `200`.
+    - `getOrder(orderId: string): Promise<OrderDetailResponse>` — `GET /api/orders/:id` with `cookie`, asserts `200`.
+    - `myOrders(): Promise<MyOrdersResponse>` — `GET /api/orders` with `cookie`, asserts `200`.
+  - `payments`:
+    - `simulateSync(req: Omit<SimulatePaymentRequest, 'mode'>): Promise<SimulatePaymentSyncResponse>`
+      - Sends `POST ${PAYMENTS_URL}/simulate` with `x-api-key: env.PROVIDER_API_KEY`, `content-type: application/json`, body `{ ...req, mode: 'sync' }`.
+      - Asserts `200`, validates `SimulatePaymentSyncResponse.parse`.
+
+Also export a small helper `liveDropWindow(nowMs: number)` returning `{ opensAt: new Date(nowMs - 1_000).toISOString(), endsAt: new Date(nowMs + 3_600_000).toISOString() }` and `makeRunTag()` returning a 6-hex-char run tag (`randomBytes(3).toString('hex')`).
+
+---
+
+## 3. Structured KPI Metadata (`tests/proof/src/report-meta.ts`)
+
+Define the metadata contract passed from each proof test to the Vitest reporter via `ctx.task.meta`:
+
+```ts
+export interface ProofStockNumbers {
+  total: number;
+  available: number;
+  reserved: number;
+  sold: number;
+}
+
+export interface ProofKpiMeta {
+  id: string; // '1' | '2a' | '2b' | '3' | '4'
+  kpi: string;
+  expected: string;
+  actual: string;
+  stock: ProofStockNumbers | null;
+  detail: string;
+}
+
+declare module 'vitest' {
+  interface TaskMeta {
+    proof?: ProofKpiMeta;
+  }
+}
+```
+
+Provide a helper `setProofMeta(ctx: TestContext, meta: ProofKpiMeta): void` that assigns `ctx.task.meta.proof = meta`.
+
+**Failure-path visibility:** In each proof test, initialize `ctx.task.meta.proof` early with `id`, `kpi`, `expected`, `stock: null`, `actual: 'incomplete'`, and update it whenever you fetch the drop's stock (and before final assertions). That way, if an assertion fails mid-test, the reporter STILL displays the row as `FAIL` together with the latest observed `total/avail/res/sold` stock numbers and the failing error message.
+
+---
+
+## 4. The Four Proof Tests (`01` → `04`)
+
+Keep `tests/proof/00-smoke.proof.ts` intact (it runs first and has no `proof` KPI meta, so it stays out of the 5-row KPI table while still failing the run if health checks fail).
+
+Every test below:
+- Reads server time via `await api.test.clock()` and creates its drop with `liveDropWindow(clock.nowMs)` and a unique title containing `runTag` (and iteration index when `PROOF_REPEAT > 1`).
+- Asserts **zero `5xx`** on every HTTP call.
+- Verifies **both** `admin.stock(drop.id)` (`reconcile.ok === true`, `reconcile.diffs` empty) and `api.test.invariants(drop.id)` (`ok === true`, `diffs` empty).
+
+### 4.1 `tests/proof/01-no-oversell-pooled.proof.ts` — KPI `1`: No oversell (pooled)
+- Loop `iter` from `1` to `env.PROOF_REPEAT`:
+  - Create pooled drop: `stockType: 'pooled'`, `totalStock: 50`, `perPlayerLimit: 1`, `priceCents: 1999`, `category: 'currency_pack'`.
+  - Create 500 ephemeral players via `api.test.createPlayers(500, 'pooled')`.
+  - Fire all 500 attempts concurrently via `Promise.all`:
+    - Each player calls `player.reserve(drop.id, { quantity: 1 })`.
+    - Immediately assert `res.status < 500`.
+    - If `res.ok` (`201`): call `player.checkout(res.data.orderId)` (assert `status < 500`, `ok === true`, `status === 201`), then call `payments.simulateSync({ paymentId: checkout.data.paymentId, amountCents: checkout.data.amountCents, script: [{ type: 'payment.succeeded' }] })` (assert `deliveries.length === 1`, `deliveries[0].httpStatus === 200`, `deliveries[0].apiResult === 'applied'`).
+  - Assertions:
+    - `500` total attempts, `0` responses with `status >= 500`.
+    - Exactly `50` reserve `201` winners and `450` reserve `409` responses with `error.code === 'SOLD_OUT'`.
+    - All `50` winner `orderId`s are distinct; all `50` winner `buyerId`s are distinct.
+    - `stock = await admin.stock(drop.id)`:
+      - `total: 50, available: 0, reserved: 0, sold: 50, dropState: 'sold_out'`, `reconcile: { ok: true, diffs: [] }`.
+    - `orders = await admin.orders({ offerId: drop.id, pageSize: 100 })`:
+      - `orders.total === 50`, `orders.items.length === 50`.
+      - Every order has `status === 'confirmed'`, `payment?.status === 'succeeded'`, and `receiptId` matching `/^rcpt_/`.
+    - `inv = await api.test.invariants(drop.id)`:
+      - `inv.ok === true`, `inv.diffs` is `[]`, `inv.recomputed.ordersConfirmed === 50`, `inv.recomputed.ordersReserved === 0`, `inv.recomputed.usagePurchased === 50`, `inv.recomputed.usageHeld === 0`, `inv.recomputed.limitViolations === 0`.
+- Record `ProofKpiMeta`:
+  - `id: '1'`, `kpi: 'No oversell (pooled)'`
+  - `stock: { total: 50, available: 0, reserved: 0, sold: 50 }`
+  - `detail`: `'500 attempts → 50 confirmed, 450 SOLD_OUT'` (append ` (${env.PROOF_REPEAT}×)` when `env.PROOF_REPEAT > 1`).
+
+### 4.2 `tests/proof/02-serial-and-limit.proof.ts` — KPI `2a` (Same serial) & KPI `2b` (Per-player limit)
+
+#### Test `2a`: Same serial
+- Loop `iter` from `1` to `env.PROOF_REPEAT`:
+  - Create numbered drop: `stockType: 'numbered'`, `totalStock: 10`, `perPlayerLimit: 1`, `priceCents: 2499`, `category: 'skin'`.
+  - Create 50 ephemeral players (`api.test.createPlayers(50, 'serial')`).
+  - Fire 50 parallel `player.reserve(drop.id, { serials: [7] })` via `Promise.all`.
+  - Assertions:
+    - Zero `5xx`.
+    - Exactly `1` winner with `status === 201` and `data.serials` equal to `[7]`.
+    - Exactly `49` losers with `status === 409` and `error.code === 'SERIAL_TAKEN'`.
+  - Winner checks out (`201`) and simulates `payment.succeeded` (`mode: 'sync'`, `httpStatus: 200`, `apiResult: 'applied'`).
+  - `stock = await admin.stock(drop.id)`:
+    - `total: 10, available: 9, reserved: 0, sold: 1, dropState: 'live'`, `reconcile: { ok: true, diffs: [] }`.
+  - `offerDetail = await winner.getOffer(drop.id)`:
+    - Unit `serial === 7` has `state === 'sold'`; all other 9 serials (`1..6, 8..10`) have `state === 'available'`.
+  - `orders = await admin.orders({ offerId: drop.id, pageSize: 20 })`:
+    - `orders.total === 1`, `orders.items[0].status === 'confirmed'`, `orders.items[0].serials` equals `[7]`.
+  - `inv = await api.test.invariants(drop.id)`:
+    - `inv.ok === true`, `inv.diffs` is `[]`, `inv.recomputed.unitsTotal === 10`, `inv.recomputed.unitsSold === 1`, `inv.recomputed.unitsAvailable === 9`, `inv.recomputed.unitsReserved === 0`, `inv.recomputed.mismatchedUnitOrders === 0`.
+- Record `ProofKpiMeta`:
+  - `id: '2a'`, `kpi: 'Same serial'`, `stock: { total: 10, available: 9, reserved: 0, sold: 1 }`, `detail: '50 attempts on #7 → 1 winner'`.
+
+#### Test `2b`: Per-player limit + Idempotency-Key
+- Loop `iter` from `1` to `env.PROOF_REPEAT`:
+  - Create pooled drop: `stockType: 'pooled'`, `totalStock: 100`, `perPlayerLimit: 2`, `priceCents: 999`, `category: 'bundle'`.
+  - Create 2 ephemeral players `[player1, player2]` (`api.test.createPlayers(2, 'limit')`). Neither has any `player_offer_usage` row yet.
+  - **Round 1 (`player1`, first-time concurrency race):** fire 20 parallel `player1.reserve(drop.id, { quantity: 1 })` with **20 distinct `Idempotency-Key`s**.
+    - Assert zero `5xx`.
+    - Assert exactly `2` × `201` and `18` × `409` with `error.code === 'LIMIT_EXCEEDED'`.
+  - Confirm both winning orders in parallel (`checkout` → `simulateSync payment.succeeded`). Assert zero `5xx`, both `201` checkout, both `applied`.
+  - **Round 2 (`player1`, already at limit 2):** fire 20 more parallel `player1.reserve(drop.id, { quantity: 1 })` with 20 distinct `Idempotency-Key`s.
+    - Assert zero `5xx`.
+    - Assert `0` × `201` and `20` × `409` with `error.code === 'LIMIT_EXCEEDED'`.
+  - Assert `(await player1.getOffer(drop.id)).myUsage` equals `{ held: 0, purchased: 2, remainingLimit: 0 }`.
+  - **Same-`Idempotency-Key` race (`player2`):**
+    - Generate ONE UUID `sharedKey = randomUUID()`.
+    - Fire 2 parallel `player2.reserve(drop.id, { quantity: 1 }, { idempotencyKey: sharedKey })`.
+    - Assert zero `5xx`.
+    - Assert both succeeded (`ok === true`), sorted statuses equal `[200, 201]`, both returned the **exact same `orderId`**, and `(await player2.getOffer(drop.id)).myUsage` equals `{ held: 1, purchased: 0, remainingLimit: 1 }`.
+  - `stock = await admin.stock(drop.id)`:
+    - `total: 100, available: 97, reserved: 1, sold: 2, dropState: 'live'`, `reconcile: { ok: true, diffs: [] }`. (2 sold by `player1`, 1 held by `player2`.)
+  - `inv = await api.test.invariants(drop.id)`:
+    - `inv.ok === true`, `inv.diffs` is `[]`, `inv.recomputed.ordersConfirmed === 2`, `inv.recomputed.ordersReserved === 1`, `inv.recomputed.usagePurchased === 2`, `inv.recomputed.usageHeld === 1`, `inv.recomputed.limitViolations === 0`.
+- Record `ProofKpiMeta`:
+  - `id: '2b'`, `kpi: 'Per-player limit'`, `stock: { total: 100, available: 97, reserved: 1, sold: 2 }`, `detail: '20+20 parallel, limit 2 → 2 sold; same-key → 1 held'`.
+
+### 4.3 `tests/proof/03-webhook-correctness.proof.ts` — KPI `3`: Webhook correctness
+- Loop `iter` from `1` to `env.PROOF_REPEAT`:
+  - Create pooled drop: `stockType: 'pooled'`, `totalStock: 1`, `perPlayerLimit: 1`, `priceCents: 1499`, `category: 'battle_pass'`.
+  - Create 1 ephemeral player `[player]`.
+  - `player.reserve(drop.id, { quantity: 1 })` → assert `201`.
+  - `player.checkout(orderId)` → assert `201`.
+  - Generate `succeededEventId = 'evt_ok_' + randomUUID()`, `failedEventId = 'evt_fail_' + randomUUID()`, `tamperedEventId = 'evt_bad_' + randomUUID()`.
+  - Call `payments.simulateSync` with `paymentId`, `amountCents`, and 5-step script:
+    1. `{ type: 'payment.succeeded', eventId: succeededEventId, parallelGroup: 'dup-pair' }`
+    2. `{ type: 'payment.succeeded', eventId: succeededEventId, parallelGroup: 'dup-pair' }`
+    3. `{ type: 'payment.succeeded', eventId: succeededEventId }`
+    4. `{ type: 'payment.failed', eventId: failedEventId }`
+    5. `{ type: 'payment.succeeded', eventId: tamperedEventId, tamperSignature: true }`
+  - Assertions:
+    - `deliveries.length === 5`, zero `5xx` (`d.httpStatus !== null && d.httpStatus < 500` for every delivery).
+    - Deliveries `[0, 1]` (parallel exact duplicate pair): both `httpStatus === 200`, and their sorted `apiResult` array equals `['applied', 'duplicate']`.
+    - Delivery `2` (3rd `payment.succeeded`): `httpStatus === 200`, `apiResult === 'duplicate'`.
+    - Delivery `3` (late `payment.failed`): `httpStatus === 200`, `apiResult === 'ignored_stale'`.
+    - Delivery `4` (tampered signature): `httpStatus === 401`, `apiResult === 'UNAUTHORIZED'`, `tampered === true`.
+    - `orders = await admin.orders({ offerId: drop.id, pageSize: 10 })`:
+      - `orders.total === 1`, `orders.items.length === 1`.
+      - `order.status === 'confirmed'`, `order.receiptId` matches `/^rcpt_/`, `order.payment?.status === 'succeeded'`.
+      - `order.webhookEvents.map((e) => e.result)` equals `['applied', 'duplicate', 'duplicate', 'ignored_stale']` (length 4 — proves tampered webhook wrote nothing to `webhook_events`).
+      - `order.webhookEvents.some((e) => e.providerEventId === tamperedEventId)` is `false`.
+    - `stock = await admin.stock(drop.id)`:
+      - `total: 1, available: 0, reserved: 0, sold: 1, dropState: 'sold_out'`, `reconcile: { ok: true, diffs: [] }`.
+    - `inv = await api.test.invariants(drop.id)`:
+      - `inv.ok === true`, `inv.diffs` is `[]`, `inv.recomputed.ordersConfirmed === 1`, `inv.recomputed.usagePurchased === 1`.
+- Record `ProofKpiMeta`:
+  - `id: '3'`, `kpi: 'Webhook correctness'`, `stock: { total: 1, available: 0, reserved: 0, sold: 1 }`, `detail: '3× succeeded + late failed → 1 confirmed; tampered → 401'`.
+
+### 4.4 `tests/proof/04-expiry.proof.ts` — KPI `4`: Reservation expiry
+- `afterAll` MUST always reset the clock and verify `clockOffsetMs === 0`:
+  ```ts
+  afterAll(async () => {
+    await api.test.resetClock();
+    const health = await api.health();
+    expect(health.clockOffsetMs).toBe(0);
+  });
+  ```
+- Test body:
+  - Create pooled drop: `stockType: 'pooled'`, `totalStock: 3`, `perPlayerLimit: 3`, `priceCents: 1999`, `category: 'currency_pack'`.
+  - Create 2 ephemeral players `[playerA, playerB]`.
+  - `playerA` reserves `{ quantity: 3 }` → assert `201`. Compute `ttlMs = Date.parse(held.expiresAt) - Date.parse(held.createdAt)` and assert `ttlMs > 0`. (Self-discovering TTL from the response avoids drift if `RESERVATION_TTL_SECONDS` is customized.)
+  - `playerB` reserves `{ quantity: 1 }` → assert `409` with `error.code === 'SOLD_OUT'`.
+  - Assert `admin.stock(drop.id)` is `{ total: 3, available: 0, reserved: 3, sold: 0, dropState: 'sold_out' }`.
+  - Advance fake clock synchronously: `const adv = await api.test.advanceClock(ttlMs + 1_000)`.
+    - Assert `adv.offsetMs >= ttlMs + 1_000` and `adv.expiredCount >= 1`.
+  - Assert `(await playerA.getOrder(held.orderId)).order.status === 'expired'`.
+  - Assert `admin.stock(drop.id)` is `{ total: 3, available: 3, reserved: 0, sold: 0, dropState: 'live', reconcile: { ok: true, diffs: [] } }`.
+  - `playerB` reserves `{ quantity: 1 }` → assert `201` (zero 5xx).
+  - `playerA` attempts late checkout `playerA.checkout(held.orderId)` → assert `409` with `error.code === 'EXPIRED'`.
+  - `finalStock = await admin.stock(drop.id)`:
+    - Assert `{ total: 3, available: 2, reserved: 1, sold: 0, dropState: 'live', reconcile: { ok: true, diffs: [] } }`.
+  - `inv = await api.test.invariants(drop.id)`:
+    - Assert `inv.ok === true`, `inv.diffs` is `[]`, `inv.recomputed.ordersReserved === 1`, `inv.recomputed.usageHeld === 1`, `inv.recomputed.ordersConfirmed === 0`.
+- Record `ProofKpiMeta`:
+  - `id: '4'`, `kpi: 'Reservation expiry'`, `stock: { total: 3, available: 2, reserved: 1, sold: 0 }`, `detail: 'expired after TTL+1s (fake clock), re-reserved by B'`.
+
+---
+
+## 5. Custom Vitest Reporter (`tests/proof/src/reporter.ts`)
+
+Implement `export class ProofReporter implements Reporter` (importing `Reporter`, `TestModule`, `TestRunEndReason` from `vitest/node`):
+- Use Vitest 3's non-deprecated `async onTestRunEnd(testModules: ReadonlyArray<TestModule>, unhandledErrors: ReadonlyArray<SerializedError>, _reason: TestRunEndReason): Promise<void>`.
+- Walk `testModules` → `mod.children.allTests()` and collect every `TestCase` whose `testCase.meta().proof` is defined.
+- For each collected KPI test:
+  - `result = testCase.result()`
+  - `pass = result.state === 'passed'`
+  - `error = result.state === 'failed' ? (result.errors?.[0]?.message ?? 'Test failed') : null`
+- After all tests (including `04-expiry`'s `afterAll`) have completed, fetch `GET ${API_URL}/api/health` (catching network/parse errors gracefully) to read `clockOffsetMsAfter: number | null`.
+- Determine `overallPass = unhandledErrors.length === 0 && rows.length > 0 && rows.every((r) => r.pass)` AND every non-KPI test module (e.g. `00-smoke`) also passed (`testModules.every((m) => m.ok())`).
+- Write `proof-report.json` to `env.PROOF_REPORT_PATH ?? path.resolve(process.cwd(), 'proof-report.json')` with fields:
+  `{ runId, finishedAt, passed, repeat, clockOffsetMsAfter, results: [{ id, kpi, test, pass, expected, actual, stock, detail, error }] }`.
+- Print the compact aligned report table to `stdout` (format matching the plan):
+  ```
+  DropVault proof report  run=<6-hex>  clockOffsetMs(after)=0
+  #   KPI                       Result  Stock total/avail/res/sold  Detail
+  1   No oversell (pooled)      PASS    50 / 0 / 0 / 50             500 attempts → 50 confirmed, 450 SOLD_OUT
+  2a  Same serial               PASS    10 / 9 / 0 / 1              50 attempts on #7 → 1 winner
+  2b  Per-player limit          PASS    100 / 97 / 1 / 2            20+20 parallel, limit 2 → 2 sold; same-key → 1 held
+  3   Webhook correctness       PASS    1 / 0 / 0 / 1               3× succeeded + late failed → 1 confirmed; tampered → 401
+  4   Reservation expiry        PASS    3 / 2 / 1 / 0               expired after TTL+1s (fake clock), re-reserved by B
+  ```
+- If any row failed, print its `FAIL` status, stock numbers (or `n/a` if unavailable), and quote its failing error message clearly below the table.
+
+---
+
+## 6. `scripts/verify.sh`
+
+Create executable `scripts/verify.sh` (`chmod +x scripts/verify.sh`):
+- `#!/usr/bin/env bash` with `set -euo pipefail`.
+- Resolve `REPO_ROOT` from `BASH_SOURCE[0]` and `cd "$REPO_ROOT"`.
+- Check `docker` and `docker compose` are available.
+- If `curl` is available, check `${API_HEALTH_URL:-http://localhost:8080/api/health}` (`curl -fsS --max-time 5 ... >/dev/null`). If it fails, print a clear message telling the user to start the stack first (`./scripts/bootstrap.sh && docker compose up --build`) and exit non-zero — do **not** start containers automatically.
+- Run:
+  ```bash
+  docker compose --profile test run --rm --no-deps \
+    -e PROOF_REPEAT="${PROOF_REPEAT:-1}" \
+    proof-tests
+  ```
+  (Note: `--no-deps` prevents Compose from spinning up or touching the running stack; the container runs Vitest against `http://api:3000` and `http://payments-mock:4000` on the existing Compose network and prints the report table directly without needing host Node or `jq`.)
+- Exit with the exact exit code from `docker compose ... run`.
+
+---
+
+## 7. Verify Skills & `AGENTS.md`
+
+### 7.1 `.agents/skills/verify-dropvault/SKILL.md`
+Create with exact frontmatter and concise instructions:
+```md
+---
+name: verify-dropvault
+description: Runs the four DropVault proof tests against the running stack and prints a pass/fail report with stock numbers. Use before committing inventory, payment, or expiry changes, and before submission.
+---
+
+1. Check the stack is up: `curl -fsS http://localhost:8080/api/health`. If it fails, tell the user to run
+   `./scripts/bootstrap.sh && docker compose up --build` and stop. Do not start or change the stack yourself.
+2. Run `./scripts/verify.sh`. It runs the `proof-tests` container against the running stack, sequentially
+   (`00`→`04`). Test #4 resets the fake clock in its teardown.
+3. Print the report table exactly as the script outputs it. On failure, quote the failing assertion and the
+   stock numbers. Do not retry, and do not edit tests to make them pass.
+4. Confirm `clockOffsetMs` is `0` in `http://localhost:8080/api/health` afterwards; report it if not.
+```
+
+### 7.2 `.claude/skills/verify-dropvault/SKILL.md`
+Create reference-only pointer:
+```md
+---
+name: verify-dropvault
+description: Runs the four DropVault proof tests against the running stack and prints a pass/fail report with stock numbers.
+---
+
+The real instructions are in `.agents/skills/verify-dropvault/SKILL.md`. Read that file and follow it exactly.
+```
+
+### 7.3 `AGENTS.md`
+Update `AGENTS.md` minimally:
+- Under `## 3. Commands`, add `- Verify (proof tests + report): ./scripts/verify.sh` alongside the compose proof-tests command.
+- Under `## 7. Testing Rules` and `## 11. Verify Skill`, remove `(added in step 6)` since both are now present.
+
+---
+
+## 8. `AI_LOG.md`
+
+Append this prompt verbatim to `AI_LOG.md` in chronological order (matching the existing format).
+
+---
+
+## 9. Verification Checklist (run all and report actual outputs)
+
+1. `pnpm typecheck` — must pass across all 5 workspace packages (`@dropvault/proof-tests` included).
+2. `pnpm test` — all unit & integration tests pass.
+3. `pnpm format:check` — all tracked files pass Prettier. (If an untracked `*.history.md` exists in the repo root, do not commit it; verify `prettier --check` on all tracked files or clean up only what belongs to your changes.)
+4. Rebuild the single multi-stage image and ensure the stack is healthy:
+   ```bash
+   docker compose up -d --build
+   curl -fsS http://localhost:8080/api/health
+   ```
+5. Run `./scripts/verify.sh` **twice in a row**:
+   - Both runs exit `0`.
+   - All 5 KPI rows (`1`, `2a`, `2b`, `3`, `4`) print `PASS` with exact expected stock numbers and `clockOffsetMs(after)=0`.
+   - Confirm `curl -fsS http://localhost:8080/api/health` shows `"clockOffsetMs":0` after each run.
+6. Flake check: run `PROOF_REPEAT=5 ./scripts/verify.sh`:
+   - Exits `0`, zero 5xx, zero flakiness across 5 consecutive repeats of all concurrency proofs, `clockOffsetMs(after)=0`.
+7. Forced-failure clock-reset test:
+   - Temporarily force an assertion failure inside `tests/proof/04-expiry.proof.ts` right after `advanceClock(...)` (or run a single failing test run on host against `API_URL=http://localhost:8080` via `pnpm --filter @dropvault/proof-tests exec vitest run 04-expiry.proof.ts`), observe that Test #4 FAILS, and confirm `curl -fsS http://localhost:8080/api/health` STILL reports `"clockOffsetMs":0` because `afterAll` ran.
+   - Revert the temporary break cleanly (`git checkout -- tests/proof/04-expiry.proof.ts`) and confirm `git status` is clean.
+8. Check `bash -n scripts/verify.sh` and `ls -l scripts/verify.sh` (executable bit set).
+
+---
+
+## 10. Commit Plan (real commits, conventional messages, do not squash, do not push)
+
+1. `test(proof): add typed HTTP client, global clock-reset setup, and custom KPI reporter`
+2. `test(proof): implement the four deterministic black-box proof tests`
+3. `chore(verify): add scripts/verify.sh, verify-dropvault skills, and update AGENTS.md`
+4. `docs(ai-log): append step 6 prompt`
+
+When you finish implementation, validate it with using test-audit 
+````
