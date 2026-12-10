@@ -23,6 +23,8 @@ const EnvSchema = z
       .default('info'),
     WEB_DIST_DIR: optionalNonEmptyString,
     PUBLIC_APP_URL: z.string().url(),
+    PAYMENTS_PUBLIC_URL: z.string().url(),
+    PAYMENTS_INTERNAL_URL: z.string().url(),
     WEBHOOK_SECRET: z.string().min(32),
     PROVIDER_API_KEY: z.string().min(32),
     TEST_CONTROLS: booleanString.default(false),

@@ -55,7 +55,8 @@ export function registerErrorHandlers(
 
     const statusCode = (err as FastifyError).statusCode;
     if (typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500) {
-      return sendError(reply, req.id, statusCode, ErrorCode.VALIDATION_FAILED, err.message);
+      const code = statusCode === 404 ? ErrorCode.NOT_FOUND : ErrorCode.VALIDATION_FAILED;
+      return sendError(reply, req.id, statusCode, code, err.message);
     }
 
     if (isPgBusyError(err)) {

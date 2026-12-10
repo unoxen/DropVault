@@ -43,6 +43,8 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     DB_POOL_MAX: 5,
     LOG_LEVEL: 'silent',
     PUBLIC_APP_URL: 'http://localhost:5173',
+    PAYMENTS_PUBLIC_URL: 'http://localhost:4000',
+    PAYMENTS_INTERNAL_URL: 'http://localhost:4000',
     WEBHOOK_SECRET: 'a'.repeat(32),
     PROVIDER_API_KEY: 'b'.repeat(32),
     TEST_CONTROLS: false,
@@ -307,6 +309,7 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
         authorization: 'Bearer raw-auth-token-123',
         cookie: 'dv_session=raw-cookie-token-456',
         'x-test-token': 'raw-test-token-789',
+        'x-api-key': 'raw-provider-api-key-000',
       },
     });
     expect(res.statusCode).toBe(200);
@@ -317,6 +320,7 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
     expect(output).not.toContain('raw-auth-token-123');
     expect(output).not.toContain('raw-cookie-token-456');
     expect(output).not.toContain('raw-test-token-789');
+    expect(output).not.toContain('raw-provider-api-key-000');
     expect(output).not.toContain('raw-secret-password-999');
     expect(output).not.toContain('raw-set-cookie-000');
   });

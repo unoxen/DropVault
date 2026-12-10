@@ -36,6 +36,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         'req.headers.authorization',
         'req.headers.cookie',
         'req.headers["x-test-token"]',
+        'req.headers["x-api-key"]',
         'res.headers["set-cookie"]',
         '*.password',
       ],

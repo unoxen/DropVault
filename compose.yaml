@@ -38,6 +38,8 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:?run ./scripts/bootstrap.sh}:${POSTGRES_PASSWORD:?run ./scripts/bootstrap.sh}@postgres:5432/${POSTGRES_DB:?run ./scripts/bootstrap.sh}
       WEB_DIST_DIR: /app/public
       PUBLIC_APP_URL: http://localhost:8080
+      PAYMENTS_PUBLIC_URL: ${PAYMENTS_PUBLIC_URL:-http://localhost:4000}
+      PAYMENTS_INTERNAL_URL: http://payments-mock:4000
       TEST_CONTROLS: ${TEST_CONTROLS:-true}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:?run ./scripts/bootstrap.sh}
       PROVIDER_API_KEY: ${PROVIDER_API_KEY:?run ./scripts/bootstrap.sh}

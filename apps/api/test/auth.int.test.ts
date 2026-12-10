@@ -27,6 +27,8 @@ function makeConfig(dbUrl: string, overrides: Partial<AppConfig> = {}): AppConfi
     DB_POOL_MAX: 5,
     LOG_LEVEL: 'silent',
     PUBLIC_APP_URL: 'http://localhost:5173',
+    PAYMENTS_PUBLIC_URL: 'http://localhost:4000',
+    PAYMENTS_INTERNAL_URL: 'http://localhost:4000',
     WEBHOOK_SECRET: 'a'.repeat(32),
     PROVIDER_API_KEY: 'b'.repeat(32),
     TEST_CONTROLS: true,

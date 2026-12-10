@@ -15,6 +15,8 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     DB_POOL_MAX: 2,
     LOG_LEVEL: 'error',
     PUBLIC_APP_URL: 'http://localhost:5173',
+    PAYMENTS_PUBLIC_URL: 'http://localhost:4000',
+    PAYMENTS_INTERNAL_URL: 'http://localhost:4000',
     WEBHOOK_SECRET: 'a'.repeat(32),
     PROVIDER_API_KEY: 'b'.repeat(32),
     TEST_CONTROLS: false,
@@ -110,5 +112,31 @@ describe('bootstrapApp production seed guard and pool error logging', () => {
     } finally {
       consoleSpy.mockRestore();
     }
+  });
+
+  it('closes app and ends pool if runMigrationsFn throws during bootstrapApp', async () => {
+    const appClose = vi.fn().mockResolvedValue(undefined);
+    const poolEnd = vi.fn().mockResolvedValue(undefined);
+    const fakePool = { end: poolEnd } as unknown as pg.Pool;
+    const fakeApp = {
+      log: { error: vi.fn(), info: vi.fn(), warn: vi.fn() },
+      close: appClose,
+    } as unknown as ReturnType<typeof buildServer>;
+
+    await expect(
+      bootstrapApp({
+        config: makeConfig(),
+        version: '0.1.0',
+        migrationsDir: '/tmp/unused',
+        createPoolFn: () => fakePool,
+        buildServerFn: () => fakeApp,
+        runMigrationsFn: async () => {
+          throw new Error('migration boom');
+        },
+      }),
+    ).rejects.toThrow('migration boom');
+
+    expect(appClose).toHaveBeenCalledTimes(1);
+    expect(poolEnd).toHaveBeenCalledTimes(1);
   });
 });

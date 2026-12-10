@@ -53,9 +53,15 @@ export async function bootstrapApp(deps: BootDeps) {
     app.log.error({ err }, 'Idle PostgreSQL client error');
   };
 
-  await runMigrationsFn(pool, migrationsDir, app.log);
-  if (config.APP_ENV !== 'production') {
-    await seedDatabaseFn(pool, clock, { logger: app.log });
+  try {
+    await runMigrationsFn(pool, migrationsDir, app.log);
+    if (config.APP_ENV !== 'production') {
+      await seedDatabaseFn(pool, clock, { logger: app.log });
+    }
+  } catch (err) {
+    await app.close().catch(() => {});
+    await pool.end().catch(() => {});
+    throw err;
   }
 
   return { app, pool, clock };

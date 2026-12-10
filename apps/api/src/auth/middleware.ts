@@ -20,7 +20,11 @@ export function registerSessionHook(app: FastifyInstance, pool: pg.Pool, clock: 
     if (!isApiPath(pathname)) {
       return;
     }
-    if (pathname === '/api/health' || pathname === '/api/games') {
+    if (
+      pathname === '/api/health' ||
+      pathname === '/api/games' ||
+      pathname === '/api/webhooks/payments'
+    ) {
       return;
     }
 

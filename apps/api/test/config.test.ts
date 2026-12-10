@@ -6,6 +6,8 @@ const validEnv = {
   PORT: '3000',
   DATABASE_URL: 'postgres://user:pass@localhost:5432/dropvault',
   PUBLIC_APP_URL: 'http://localhost:5173',
+  PAYMENTS_PUBLIC_URL: 'http://localhost:4000',
+  PAYMENTS_INTERNAL_URL: 'http://localhost:4000',
   WEBHOOK_SECRET: 'a'.repeat(32),
   PROVIDER_API_KEY: 'b'.repeat(32),
   TEST_CONTROLS: 'false',
@@ -108,5 +110,20 @@ describe('parseConfig', () => {
       expect(caught).toBeInstanceOf(ConfigError);
       expect((caught as ConfigError).issues.some((i) => i.key === 'SESSION_TTL_HOURS')).toBe(true);
     }
+  });
+
+  it('requires valid URLs for PAYMENTS_PUBLIC_URL and PAYMENTS_INTERNAL_URL', () => {
+    const { PAYMENTS_PUBLIC_URL: _pub, ...noPub } = validEnv;
+    expect(() => parseConfig(noPub)).toThrow(ConfigError);
+
+    const { PAYMENTS_INTERNAL_URL: _int, ...noInt } = validEnv;
+    expect(() => parseConfig(noInt)).toThrow(ConfigError);
+
+    expect(() => parseConfig({ ...validEnv, PAYMENTS_PUBLIC_URL: 'not-a-url' })).toThrow(
+      ConfigError,
+    );
+    expect(() => parseConfig({ ...validEnv, PAYMENTS_INTERNAL_URL: 'not-a-url' })).toThrow(
+      ConfigError,
+    );
   });
 });

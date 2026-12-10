@@ -16,6 +16,8 @@ function makeConfig(): AppConfig {
     DB_POOL_MAX: 5,
     LOG_LEVEL: 'silent',
     PUBLIC_APP_URL: 'http://localhost:5173',
+    PAYMENTS_PUBLIC_URL: 'http://localhost:4000',
+    PAYMENTS_INTERNAL_URL: 'http://localhost:4000',
     WEBHOOK_SECRET: 'a'.repeat(32),
     PROVIDER_API_KEY: 'b'.repeat(32),
     TEST_CONTROLS: false,
@@ -296,5 +298,17 @@ describe('HTTP error handler contract', () => {
     expect(res.statusCode).toBe(400);
     expect(res.headers['cache-control']).toBe('no-store');
     expect(ErrorBody.parse(res.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+  });
+
+  it('maps Fastify 404 statusCode errors to ErrorCode.NOT_FOUND', async () => {
+    const app = createApp();
+    app.get('/api/thrown-404', async () => {
+      throw Object.assign(new Error('Missing resource'), { statusCode: 404 });
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/api/thrown-404' });
+    expect(res.statusCode).toBe(404);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(ErrorBody.parse(res.json()).code).toBe(ErrorCode.NOT_FOUND);
   });
 });
