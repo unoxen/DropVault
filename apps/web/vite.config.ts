@@ -14,5 +14,14 @@ export default defineConfig({
   },
   build: {
     sourcemap: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom', 'react-router-dom'],
+          mantine: ['@mantine/core', '@mantine/hooks'],
+          data: ['@tanstack/react-query', 'qrcode', 'lucide-react'],
+        },
+      },
+    },
   },
 });
