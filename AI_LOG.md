@@ -759,3 +759,434 @@ docker compose down
 3. **Deviations** from this prompt, each with the reason.
 4. **Open issues / risks** for step 3.
 ````
+
+## Prompt 2
+
+`/test-audit`
+Return only a severity table (`Blocker`, `Risk`, `Minor`) and missing test cases if you find them
+
+## Prompt 3
+
+Address proposed fixes and add missing test cases
+
+## Prompt 4
+
+`/test-audit` 
+Return only a severity table (`Blocker`, `Risk`, `Minor`) and missing test cases if you find them
+
+## Prompt 5
+
+`/goal`
+Address proposed fixes and add missing test cases
+
+After each fix and a new test case run `/test-audit` to make sure no new issue comes up.
+
+
+## Step 3 — API Core
+
+`````markdown
+/goal 
+# Prompt — DropVault Step 3: API Core (Clock, Auth & Sessions, Catalog, Admin Drop Creation)
+
+> Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the planning conversation.
+
+---
+
+You are implementing **step 3 (API core)** of **DropVault** in `/Users/admin/Projects/DropVault`. Steps 1 and 2 (workspace skeleton, Docker stack, `pg` pool, migration runner, `0001_init.sql`, scrypt password helper, idempotent seed, and hardening tests) are already committed on `main`. Read `AGENTS.md` first and follow every rule in it.
+
+Your job in this step is:
+1. `ControllableClock` (wired when `TEST_CONTROLS=true`)
+2. Typed `AppError` + auth error codes
+3. Session-cookie authentication (`login` / `logout` / `me`) and server-side RBAC (`requireAuth`, `requireRole`)
+4. Public catalog & reference endpoints (`GET /api/games`, `GET /api/offers` with search + all combinable filters, `GET /api/offers/:id` with viewer-safe numbered unit grid + `myUsage`)
+5. Admin drop creation & stock read (`POST /api/admin/offers`, `GET /api/admin/offers/:id/stock`) behind server-enforced `requireRole('admin')`
+6. Unit + integration tests proving clock behavior, auth/session/RBAC security, every catalog filter, and admin drop creation.
+
+No inventory reservations, checkouts, sweeper, webhooks, refunds, gift claims, or `/__test/*` routes yet (those are Step 4).
+
+## 0. Ground rules for this task
+
+- **Minimal, scoped diff.** Touch only the files listed in this prompt. Do not build Step 4+ reservation/payment/webhook/test-control endpoints or any web UI changes.
+- **Time comes only from `Clock`, read once per request.** Never use SQL `now()` or `Date.now()` in route handlers, session checks, or derived `dropState` calculations.
+- **No external I/O inside a DB transaction.** Keep transactions short (`READ COMMITTED`).
+- **Never leak secrets, session tokens, password hashes, or other players' data.**
+  - Store only `sha256(rawToken)` (`bytea`) in `sessions`. Never log raw tokens or passwords.
+  - Add `'res.headers["set-cookie"]'` to pino `redact` in `server.ts`.
+  - In `GET /api/offers/:id`, never expose `units.order_id` or another player's `buyer_id`/`recipient_id` — only expose the derived unit state (`available | reserved_by_others | reserved_by_me | sold`).
+- **Config parity.** Every new env var goes into both `apps/api/src/config.ts` and `.env.example` (and `compose.yaml` if overridden) in the same change.
+- **Verify before claiming.** Run every command in §9 and report real output.
+- **Stop when stuck.** If the same issue fails twice or a requirement conflicts with existing code, stop and report.
+- **Real commit history.** Make small conventional commits as listed in §10. Do not squash, do not push.
+
+## 1. Shared schemas & error codes (`packages/shared/src/index.ts`)
+
+Keep all existing exports unchanged and add:
+
+### Expanded `ErrorCode` & `ErrorBody`
+Add to `ErrorCode` (and the `ErrorBody.shape.code` enum):
+- `UNAUTHORIZED: 'UNAUTHORIZED'`
+- `FORBIDDEN: 'FORBIDDEN'`
+- `INVALID_CREDENTIALS: 'INVALID_CREDENTIALS'`
+
+### Auth DTOs
+- `AuthUser`: `{ id: z.string().uuid(), username: z.string(), displayName: z.string(), role: UserRoleSchema }`
+- `LoginRequest`: `{ username: z.string().trim().min(1).max(64), password: z.string().min(1).max(128) }`
+- `AuthResponse`: `{ user: AuthUser }`
+
+### Games & Catalog DTOs
+- `GameDto`: `{ id: z.string().uuid(), slug: z.string(), name: z.string() }`
+- `GamesResponse`: `{ games: z.array(GameDto), categories: z.array(CategorySchema) }`
+- `CatalogSort`: `'opens_at_asc' | 'opens_at_desc' | 'price_asc' | 'price_desc'` (`CatalogSortSchema`)
+- `CatalogQuery`: zod schema for `GET /api/offers` query params:
+  - Support both comma-separated (`?game=a,b`) and repeated (`?game=a&game=b`) multi-select values via a small reusable preprocessor helper for `game`, `category`, and `state`:
+    - `q`: optional trimmed string (empty string treated as `undefined`, max 100 chars)
+    - `game`: optional array of non-empty game slug strings
+    - `category`: optional array of `CategorySchema`
+    - `state`: optional array of `DropStateSchema`
+    - `minPriceCents`: optional coerced int `>= 0`
+    - `maxPriceCents`: optional coerced int `>= 0`
+    - `opensFrom`: optional `z.string().datetime({ offset: true })`
+    - `opensTo`: optional `z.string().datetime({ offset: true })`
+    - `sort`: `CatalogSortSchema.default('opens_at_asc')`
+    - `page`: coerced int `>= 1`, default `1`
+    - `pageSize`: coerced int `1..100`, default `24`
+  - `.superRefine`:
+    - if both `minPriceCents` and `maxPriceCents` are set and `minPriceCents > maxPriceCents` → validation issue on `maxPriceCents`
+    - if both `opensFrom` and `opensTo` are set and `Date.parse(opensFrom) > Date.parse(opensTo)` → validation issue on `opensTo`
+- `OfferSummaryDto`:
+  ```ts
+  {
+    id: uuid,
+    gameId: uuid,
+    gameSlug: string,
+    gameName: string,
+    title: string,
+    description: string,
+    category: CategorySchema,
+    priceCents: int > 0,
+    stockType: StockTypeSchema,
+    totalStock: int > 0,
+    availableCount: int >= 0,
+    reservedCount: int >= 0,
+    soldCount: int >= 0,
+    perPlayerLimit: int >= 1,
+    opensAt: iso datetime,
+    endsAt: iso datetime,
+    dropState: DropStateSchema,
+  }
+  ```
+- `CatalogResponse`:
+  `{ items: z.array(OfferSummaryDto), total: z.number().int().nonnegative(), page: z.number().int().positive(), pageSize: z.number().int().positive(), serverTime: z.string().datetime() }`
+- `UnitGridState`: `'available' | 'reserved_by_others' | 'reserved_by_me' | 'sold'` (`UnitGridStateSchema`)
+- `OfferUnitDto`: `{ serial: z.number().int().positive(), state: UnitGridStateSchema }`
+- `PlayerOfferUsageDto`: `{ held: z.number().int().nonnegative(), purchased: z.number().int().nonnegative(), remainingLimit: z.number().int().nonnegative() }`
+- `OfferDetailResponse`:
+  `{ offer: OfferSummaryDto, units: z.array(OfferUnitDto), myUsage: PlayerOfferUsageDto.nullable(), serverTime: z.string().datetime() }`
+
+### Admin Offer DTOs
+- `CreateOfferRequest`:
+  ```ts
+  {
+    gameId: z.string().uuid(),
+    title: z.string().trim().min(1).max(160),
+    description: z.string().trim().max(2000).default(''),
+    category: CategorySchema,
+    priceCents: z.number().int().positive(),
+    stockType: StockTypeSchema,
+    totalStock: z.number().int().positive(),
+    perPlayerLimit: z.number().int().positive(),
+    opensAt: z.string().datetime({ offset: true }),
+    endsAt: z.string().datetime({ offset: true }),
+  }
+  ```
+  with `.superRefine`:
+  - `Date.parse(endsAt) > Date.parse(opensAt)` (else issue on `endsAt`)
+  - cap `totalStock`: `<= 100_000` for `pooled`, `<= 10_000` for `numbered` (prevents accidental multi-million row inserts in a single request).
+- `OfferStockResponse`:
+  `{ offerId: z.string().uuid(), stockType: StockTypeSchema, total: int, available: int, reserved: int, sold: int, dropState: DropStateSchema, serverTime: z.string().datetime() }`
+
+## 2. Config & `ControllableClock`
+
+### `apps/api/src/config.ts` & `.env.example`
+- Add `SESSION_TTL_HOURS: z.coerce.number().int().positive().default(24)` to `EnvSchema`.
+- Add `SESSION_TTL_HOURS=24` (with a one-line comment) to `.env.example` and pass `SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-24}` in `compose.yaml` under `api.environment`.
+- Update any test `makeConfig()` fixtures (`health.test.ts`, `errors.test.ts`, etc.) to include `SESSION_TTL_HOURS: 24`.
+
+### `apps/api/src/clock.ts`
+- Keep `Clock` (`now(): Date`, `offsetMs(): number`) and `SystemClock`.
+- Add `ControllableClock implements Clock`:
+  - `private _offsetMs = 0;`
+  - `now(): Date` → `new Date(Date.now() + this._offsetMs)`
+  - `offsetMs(): number` → `this._offsetMs`
+  - `advance(ms: number): void` — throws `RangeError` unless `Number.isSafeInteger(ms) && ms > 0`; adds `ms` to `_offsetMs`.
+  - `reset(): void` — sets `_offsetMs = 0`.
+- Update `apps/api/src/main.ts` to instantiate `const clock = config.TEST_CONTROLS ? new ControllableClock() : new SystemClock();`.
+
+## 3. Typed HTTP errors (`apps/api/src/http/errors.ts`)
+
+- Export `AppError extends Error`:
+  ```ts
+  export class AppError extends Error {
+    readonly statusCode: number;
+    readonly code: ErrorCode;
+    constructor(statusCode: number, code: ErrorCode, message: string) {
+      super(message);
+      this.name = 'AppError';
+      this.statusCode = statusCode;
+      this.code = code;
+    }
+  }
+  ```
+- In `app.setErrorHandler`:
+  - If `err instanceof AppError`, return `sendError(reply, req.id, err.statusCode, err.code, err.message)`.
+  - Keep existing `ZodError` / Fastify validation → `400 VALIDATION_FAILED`, PG busy/timeout → `503 SERVER_BUSY` + `Retry-After: 1`, fallback → `500 INTERNAL`.
+
+## 4. Auth, sessions & server-side RBAC (`apps/api/src/auth/` + `apps/api/src/routes/auth.ts`)
+
+Add `@fastify/cookie` to `apps/api/package.json` (`pnpm --filter @dropvault/api add @fastify/cookie`).
+
+### `apps/api/src/auth/sessions.ts`
+- Export `SESSION_COOKIE_NAME = 'dv_session'`.
+- Export `hashSessionToken(rawToken: string): Buffer` (`createHash('sha256').update(rawToken, 'utf8').digest()`).
+- Export `createSession(pool: pg.Pool, clock: Clock, userId: string, ttlHours: number): Promise<{ rawToken: string; expiresAt: Date }>`:
+  - Reads `const now = clock.now()` once.
+  - `rawToken = randomBytes(32).toString('base64url')`.
+  - `expiresAt = new Date(now.getTime() + ttlHours * 3_600_000)`.
+  - Inserts `(hashSessionToken(rawToken), userId, expiresAt)` into `sessions`.
+  - Returns `{ rawToken, expiresAt }`.
+- Export `resolveSession(pool: pg.Pool, clock: Clock, rawToken: string): Promise<AuthUser | null>`:
+  - Reads `const now = clock.now()` once.
+  - Queries:
+    ```sql
+    SELECT u.id, u.username, u.display_name, u.role
+    FROM sessions s
+    JOIN users u ON u.id = s.user_id
+    WHERE s.token_hash = $1 AND s.expires_at > $2
+    ```
+  - Maps to `AuthUser | null`.
+- Export `deleteSession(pool: pg.Pool, rawToken: string): Promise<void>`:
+  - `DELETE FROM sessions WHERE token_hash = $1`.
+
+### `apps/api/src/auth/middleware.ts`
+- Augment `fastify`'s `FastifyRequest` with `user: AuthUser | null`.
+- Register request decorator `app.decorateRequest('user', null)` and a `preHandler` hook (for `/api/*` routes, skipping `/api/health` and `/api/games` so unauthenticated reference/health calls don't hit the `sessions` table needlessly) that reads `req.cookies[SESSION_COOKIE_NAME]`, resolves the session via `resolveSession(pool, clock, rawToken)`, and sets `req.user`.
+- Export `requireAuth(req: FastifyRequest): Promise<void>`:
+  - Throws `new AppError(401, ErrorCode.UNAUTHORIZED, 'Authentication required')` if `!req.user`.
+- Export `requireRole(role: UserRole)`: returns a Fastify `preHandler`:
+  - Throws `401 UNAUTHORIZED` if `!req.user`.
+  - Throws `403 FORBIDDEN` (`'Insufficient permissions'`) if `req.user.role !== role`.
+
+### `apps/api/src/routes/auth.ts`
+Cookie options helper:
+- `{ httpOnly: true, sameSite: 'lax', path: '/', secure: config.PUBLIC_APP_URL.startsWith('https://'), maxAge: config.SESSION_TTL_HOURS * 3600 }`
+
+Endpoints:
+1. `POST /api/auth/login`
+   - Parse body with `LoginRequest`.
+   - Look up user `SELECT id, username, display_name, password_hash, role FROM users WHERE username = $1`.
+   - If not found, still run `verifyPassword(password, DUMMY_SCRYPT_HASH)` (valid format dummy hash constant) before throwing `new AppError(401, ErrorCode.INVALID_CREDENTIALS, 'Invalid username or password')` so response timing doesn't reveal valid usernames.
+   - Verify password with `verifyPassword(password, user.password_hash)`; on mismatch throw `401 INVALID_CREDENTIALS`.
+   - Create session via `createSession(pool, clock, user.id, config.SESSION_TTL_HOURS)`, set cookie `SESSION_COOKIE_NAME`, log `req.log.info({ event: 'auth.login', userId: user.id, role: user.role }, 'User logged in')`.
+   - Return `200` `AuthResponse` (`{ user: { id, username, displayName, role } }`).
+2. `POST /api/auth/logout`
+   - If cookie present, call `deleteSession(pool, rawToken)`.
+   - Clear cookie `reply.clearCookie(SESSION_COOKIE_NAME, { path: '/', httpOnly: true, sameSite: 'lax', secure: ... })`.
+   - Return `204`.
+3. `GET /api/auth/me` (`preHandler: requireAuth`)
+   - Return `200` `AuthResponse` (`{ user: req.user! }`).
+
+## 5. Catalog & games endpoints (`apps/api/src/routes/catalog.ts`)
+
+### Derived `dropState` helper
+Keep one single pure helper (`deriveDropState(offer, now)`) matching the SQL `CASE` expression:
+- `now < opensAt` → `'upcoming'`
+- `now >= endsAt` → `'ended'`
+- `availableCount === 0` → `'sold_out'`
+- else → `'live'`
+
+### Endpoints
+1. `GET /api/games`
+   - Sets `reply.header('Cache-Control', 'public, max-age=300')` (matches D6 in `DECISIONS` — update `server.ts` `onSend` hook so it sets `Cache-Control: no-store` on `/api/*` only when `reply.getHeader('cache-control') === undefined`).
+   - Queries `SELECT id, slug, name FROM games ORDER BY name ASC`.
+   - Returns `200` `GamesResponse` (`{ games, categories: Object.values(Category) }`).
+
+2. `GET /api/offers`
+   - Parse `req.query` with `CatalogQuery`.
+   - Read `const now = clock.now()` **once**.
+   - Build parameterized `WHERE` clauses safely (zero string interpolation of user values):
+     - `q`: escape `\`, `%`, `_` (`q.replace(/[\\%_]/g, '\\$&')`) and match `(o.title ILIKE $p ESCAPE '\' OR o.description ILIKE $p ESCAPE '\' OR g.name ILIKE $p ESCAPE '\')`.
+     - `game`: `g.slug = ANY($p::text[])`
+     - `category`: `o.category = ANY($p::category[])`
+     - `minPriceCents`: `o.price_cents >= $p`
+     - `maxPriceCents`: `o.price_cents <= $p`
+     - `opensFrom`: `o.opens_at >= $p::timestamptz`
+     - `opensTo`: `o.opens_at <= $p::timestamptz`
+     - `state`:
+       ```sql
+       (CASE
+         WHEN $1::timestamptz < o.opens_at THEN 'upcoming'
+         WHEN $1::timestamptz >= o.ends_at THEN 'ended'
+         WHEN o.available_count = 0 THEN 'sold_out'
+         ELSE 'live'
+       END) = ANY($p::text[])
+       ```
+   - Sort mapping (strict allowlist `switch` on validated `sort` enum, never interpolated):
+     - `opens_at_asc` → `ORDER BY o.opens_at ASC, o.id ASC`
+     - `opens_at_desc` → `ORDER BY o.opens_at DESC, o.id ASC`
+     - `price_asc` → `ORDER BY o.price_cents ASC, o.opens_at ASC, o.id ASC`
+     - `price_desc` → `ORDER BY o.price_cents DESC, o.opens_at ASC, o.id ASC`
+   - Run parameterized `COUNT(*)` query + paginated `SELECT` (`LIMIT $limit OFFSET $offset`) using the same `now` parameter.
+   - Return `200` `CatalogResponse` with `serverTime: now.toISOString()`.
+
+3. `GET /api/offers/:id`
+   - Validate `:id` with `z.string().uuid()` (`400 VALIDATION_FAILED` if invalid UUID).
+   - Read `const now = clock.now()` **once**.
+   - Fetch offer joined with `games`; if missing throw `new AppError(404, ErrorCode.NOT_FOUND, 'Offer not found')`.
+   - If `stock_type === 'numbered'`, query units:
+     ```sql
+     SELECT
+       u.serial,
+       CASE
+         WHEN u.status = 'available' THEN 'available'
+         WHEN u.status = 'sold' THEN 'sold'
+         WHEN o.buyer_id = $2 THEN 'reserved_by_me'
+         ELSE 'reserved_by_others'
+       END AS state
+     FROM units u
+     LEFT JOIN orders o ON o.id = u.order_id
+     WHERE u.offer_id = $1
+     ORDER BY u.serial ASC
+     ```
+     (pass `$2 = req.user?.id ?? null`; in SQL `buyer_id = NULL` is unknown/false so anonymous viewers always see `'reserved_by_others'`).
+   - If `req.user` is present, fetch `SELECT held, purchased FROM player_offer_usage WHERE offer_id = $1 AND player_id = $2` and compute `myUsage = { held, purchased, remainingLimit: Math.max(0, offer.perPlayerLimit - held - purchased) }`; else `myUsage = null`.
+   - Return `200` `OfferDetailResponse`.
+
+## 6. Admin drop creation & stock read (`apps/api/src/routes/admin.ts`)
+
+All routes under `/api/admin/*` must enforce `preHandler: requireRole(UserRole.ADMIN)` on the server.
+
+1. `POST /api/admin/offers`
+   - Parse body with `CreateOfferRequest`.
+   - Read `const now = clock.now()` **once**.
+   - Inside `withTransaction(pool, ...)`:
+     - Verify `gameId` exists (`SELECT id, slug, name FROM games WHERE id = $1`); if missing throw `new AppError(400, ErrorCode.VALIDATION_FAILED, 'Unknown gameId')`.
+     - Insert into `offers` with `id = randomUUID()`, `available_count = totalStock`, `reserved_count = 0`, `sold_count = 0`, `created_at = now`.
+     - If `stockType === 'numbered'`, bulk insert serials in one SQL statement:
+       ```sql
+       INSERT INTO units (offer_id, serial, status, order_id)
+       SELECT $1, gs, 'available'::unit_status, NULL
+       FROM generate_series(1, $2::int) AS gs
+       ```
+   - Log `{ event: 'admin.offer_created', offerId, gameId, stockType, totalStock, actorId: req.user!.id }`.
+   - Return `201` `OfferSummaryDto`.
+
+2. `GET /api/admin/offers/:id/stock`
+   - Validate `:id` as UUID.
+   - Read `const now = clock.now()` **once**.
+   - Select offer counters (`id, stock_type, total_stock, available_count, reserved_count, sold_count, opens_at, ends_at`); if missing throw `404 NOT_FOUND`.
+   - Return `200` `OfferStockResponse`. (Reconciliation diff badge will be added in Step 4 alongside `/__test/invariants/:offerId`.)
+
+## 7. Server wiring (`apps/api/src/http/server.ts`)
+
+- Register `@fastify/cookie`.
+- Add `'res.headers["set-cookie"]'` to pino `redact`.
+- Update the `onSend` hook so `/api/*` defaults to `Cache-Control: no-store` only if no `Cache-Control` header was explicitly set by the route (so `GET /api/games` keeps `public, max-age=300` while all other `/api/*` routes get `no-store`).
+- Register session attachment hook + `authRoutes`, `catalogRoutes`, `adminRoutes`.
+
+## 8. Tests to add (`apps/api/test/`)
+
+Follow existing test conventions (`fastify.inject`, isolated temp DB per integration test file skipped only when `DATABASE_URL` is unset, dropped in `afterAll`).
+
+1. **`clock.test.ts`** (unit):
+   - `SystemClock.offsetMs()` is `0`.
+   - `ControllableClock` starts at offset `0`, `advance(60_000)` shifts `now()` by `+60_000` ms and `offsetMs()` returns `60_000`, repeated advances accumulate, `reset()` returns offset to `0`.
+   - `advance(0)`, `advance(-1000)`, `advance(1.5)`, `advance(NaN)` all throw `RangeError`.
+
+2. **`auth.int.test.ts`** (integration against migrated + seeded temp DB):
+   - Login as `player1` with correct password → `200`, `AuthResponse`, `Set-Cookie: dv_session=...` with `HttpOnly`, `SameSite=Lax`, `Path=/`; `GET /api/auth/me` with that cookie → `200` returning `player1`.
+   - Login with wrong password → `401 INVALID_CREDENTIALS`, no cookie set.
+   - Login with unknown username → `401 INVALID_CREDENTIALS` (identical error code/message as wrong password).
+   - `GET /api/auth/me` without cookie or with bogus cookie → `401 UNAUTHORIZED`.
+   - Session expiry respects `Clock`: advancing `ControllableClock` past `SESSION_TTL_HOURS` makes `GET /api/auth/me` return `401 UNAUTHORIZED`.
+   - `POST /api/auth/logout` deletes session row and clears cookie; reusing the old cookie returns `401 UNAUTHORIZED`.
+   - Pino redaction check (via `loggerStream`): neither the plaintext password nor the raw session cookie token appears in log output during login/me/logout.
+
+3. **`catalog.int.test.ts`** (integration against migrated + seeded temp DB with a deterministic `ControllableClock`):
+   - `GET /api/games` → `200`, 3 games + 4 categories, `Cache-Control: public, max-age=300`.
+   - `GET /api/offers` (unfiltered) → `200`, `total === 150`, `Cache-Control: no-store`, response validates against `CatalogResponse`.
+   - Filter by multi-select `game` (both `?game=aether-rift,iron-horizon` and `?game=aether-rift&game=iron-horizon`) → `total === 100`, every item belongs to those 2 games.
+   - Filter by `category=skin`, `minPriceCents`/`maxPriceCents`, `state=upcoming`, `state=live,sold_out`, `opensFrom`/`opensTo` (narrows down to the `+5m` and `+15m` featured drops), and `q` search (including special `%` / `_` characters safely escaped).
+   - Combined filters (e.g. `game` + `category` + `state` + `minPriceCents` + `opensFrom/To`) work together accurately.
+   - Invalid filter ranges (`minPriceCents > maxPriceCents`, `opensFrom > opensTo`) → `400 VALIDATION_FAILED`.
+   - Derived `dropState` reacts to `Clock`: advancing `ControllableClock` by `+6 min` flips the `+5 min` featured drop from `upcoming` to `live` without any DB write!
+   - `GET /api/offers/:id`:
+     - Pooled offer returns `units: []`.
+     - Numbered offer returns ordered serials `1..totalStock`; verify a reserved unit shows `'reserved_by_me'` for its buyer, `'reserved_by_others'` for another player and anonymous viewers, and zero `orderId`/`buyerId` leakage in the JSON payload.
+     - Authenticated viewer gets accurate `myUsage` (`held`, `purchased`, `remainingLimit`); anonymous viewer gets `myUsage: null`.
+     - Invalid UUID → `400 VALIDATION_FAILED`; unknown UUID → `404 NOT_FOUND`.
+
+4. **`admin-offers.int.test.ts`** (integration against migrated + seeded temp DB):
+   - Anonymous `POST /api/admin/offers` and `GET /api/admin/offers/:id/stock` → `401 UNAUTHORIZED`.
+   - Logged-in `player1` calling `POST /api/admin/offers` and `GET /api/admin/offers/:id/stock` → `403 FORBIDDEN`.
+   - Logged-in `admin` creating a **pooled** drop → `201`, 0 rows in `units`, visible in `GET /api/offers/:id` and `GET /api/admin/offers/:id/stock`.
+   - Logged-in `admin` creating a **numbered** drop (`totalStock: 25`) → `201`, 25 `available` rows (`#1..#25`) in `units`, visible in `GET /api/offers/:id` with 25 `available` units.
+   - Invalid payloads (`endsAt <= opensAt`, unknown `gameId`, `totalStock <= 0`, numbered `totalStock > 10_000`) → `400 VALIDATION_FAILED`.
+
+## 9. Verification (run all of it, report actual output)
+
+```bash
+# Static checks
+pnpm typecheck
+pnpm format:check
+pnpm build
+
+# Bring up stack with updated image
+docker compose up --build -d --wait
+
+# Quick live smoke checks against http://localhost:8080
+curl -fsSI http://localhost:8080/api/games | grep -i 'cache-control: public, max-age=300'
+curl -fsS 'http://localhost:8080/api/offers?state=upcoming&pageSize=5' | head -c 500
+# Player login + me + forbidden admin check
+curl -fsS -c /tmp/dv_player.cookies -H 'content-type: application/json' \
+  -d '{"username":"player1","password":"player1234"}' http://localhost:8080/api/auth/login
+curl -fsS -b /tmp/dv_player.cookies http://localhost:8080/api/auth/me
+curl -s -o /dev/null -w '%{http_code}\n' -b /tmp/dv_player.cookies \
+  -X POST -H 'content-type: application/json' -d '{}' http://localhost:8080/api/admin/offers   # 403
+rm -f /tmp/dv_player.cookies
+
+# Proof smoke test + full unit/integration test suite (with DATABASE_URL loaded)
+docker compose --profile test run --rm proof-tests
+set -a && source .env && set +a && pnpm test
+
+# Hygiene
+git status --porcelain
+docker compose down
+```
+
+**Acceptance criteria:**
+- Every command above passes as annotated.
+- `pnpm typecheck && pnpm test && pnpm format:check` all pass with zero skipped integration tests.
+- No files outside the scope of this prompt were modified.
+- Preserve existing entries in `AI_LOG.md` and append this Step 3 prompt verbatim at the end.
+
+## 10. Commits (in this order, conventional messages, no squash, no push)
+
+1. `feat(shared): add auth, catalog, offer detail and admin offer DTO schemas`
+2. `feat(api): add ControllableClock, AppError and SESSION_TTL_HOURS config`
+3. `feat(api): add session-cookie auth and server-side role middleware`
+4. `feat(api): add games and combinable catalog/offer read endpoints`
+5. `feat(api): add admin-protected drop creation and stock endpoints`
+6. `test(api): add clock, auth, catalog and admin drop integration tests`
+7. `docs: append step 3 prompt to AI_LOG.md`
+
+## 11. Explicitly out of scope (do not implement)
+
+Reserve endpoint (`POST /api/offers/:id/reserve`), checkout, release, sweeper / `sweepNow()`, payment webhooks, auto-refund job, My purchases, receipts, gift claim endpoints, `/__test/*` endpoints, admin orders list / webhook history / reconcile diff, mock payment provider routes, web UI changes beyond existing health skeleton, verify skill files, `DECISIONS.md`.
+
+## 12. Final report format
+
+1. **Files created / modified**, grouped by area.
+2. **Commands run**, each with pass/fail and relevant output.
+3. **Deviations** from this prompt, each with the reason.
+4. **Open issues / risks** for step 4.
+`````
