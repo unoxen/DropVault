@@ -209,6 +209,7 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
       const pooledStock = OfferStockResponse.parse(pooledStockRes.json());
       expect(pooledStock.total).toBe(50);
       expect(pooledStock.available).toBe(50);
+      expect(pooledStock.reconcile).toEqual({ ok: true, diffs: [] });
 
       // Create numbered drop (totalStock: 25)
       const numberedCreateRes = await app.inject({

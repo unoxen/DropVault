@@ -1,0 +1,82 @@
+import type pg from 'pg';
+import { describe, expect, it, vi } from 'vitest';
+import { ControllableClock } from '../src/clock.js';
+import { RefundWorker, type RefundProviderClient } from '../src/jobs/refunds.js';
+
+describe('RefundWorker unit behavior', () => {
+  it('never holds a pool client during provider HTTP call, marks refunded on success, and retries after provider failure', async () => {
+    const clock = new ControllableClock();
+    const events: string[] = [];
+
+    const dbState = new Map<
+      string,
+      { orderId: string; amountCents: number; status: string; refundRef: string | null }
+    >([
+      ['pay-1', { orderId: 'ord-1', amountCents: 1500, status: 'refund_pending', refundRef: null }],
+    ]);
+
+    const pool = {
+      connect: vi.fn(() => {
+        throw new Error('RefundWorker must not hold a checked-out pool client across HTTP');
+      }),
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        if (sql.includes("WHERE status = 'refund_pending'")) {
+          events.push('db:select_pending');
+          const rows = [...dbState.entries()]
+            .filter(([, v]) => v.status === 'refund_pending')
+            .map(([id, v]) => ({ id, order_id: v.orderId, amount_cents: v.amountCents }));
+          return { rows, rowCount: rows.length };
+        }
+        if (sql.startsWith('UPDATE payments')) {
+          events.push('db:update_refunded');
+          const [id, refundRef] = params as [string, string, Date];
+          const row = dbState.get(id);
+          if (row && row.status === 'refund_pending') {
+            row.status = 'refunded';
+            row.refundRef = refundRef;
+            return { rows: [{ id, order_id: row.orderId }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        }
+        throw new Error(`Unexpected SQL: ${sql}`);
+      }),
+    } as unknown as pg.Pool;
+
+    let attempt = 0;
+    const provider: RefundProviderClient = {
+      refundPayment: vi.fn(async ({ paymentId }) => {
+        attempt += 1;
+        events.push(`http:refund:${paymentId}:attempt${attempt}`);
+        if (attempt === 1) {
+          throw new Error('transient network error');
+        }
+        return { refundRef: 'ref_abc123' };
+      }),
+    };
+
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const worker = new RefundWorker({ pool, clock, provider, logger });
+
+    // First run: provider fails -> remains refund_pending
+    const res1 = await worker.processPendingOnce();
+    expect(res1).toEqual({ processed: 1, refunded: 0, failed: 1 });
+    expect(dbState.get('pay-1')?.status).toBe('refund_pending');
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+
+    // Second run: provider succeeds -> transitions to refunded
+    const res2 = await worker.processPendingOnce();
+    expect(res2).toEqual({ processed: 1, refunded: 1, failed: 0 });
+    expect(dbState.get('pay-1')?.status).toBe('refunded');
+    expect(dbState.get('pay-1')?.refundRef).toBe('ref_abc123');
+    expect(pool.connect).not.toHaveBeenCalled();
+
+    // Order of operations proves DB select completed before HTTP, and DB update ran only after HTTP succeeded
+    expect(events).toEqual([
+      'db:select_pending',
+      'http:refund:pay-1:attempt1',
+      'db:select_pending',
+      'http:refund:pay-1:attempt2',
+      'db:update_refunded',
+    ]);
+  });
+});
