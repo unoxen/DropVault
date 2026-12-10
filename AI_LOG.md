@@ -3266,3 +3266,402 @@ Append this prompt verbatim to `AI_LOG.md` in chronological order (matching the 
 
 When you finish implementation, validate it with using test-audit 
 ````
+
+
+## Conversation: DropVault Step 7 Player Web App
+
+### Prompt 1
+````
+/goal 
+# Prompt — DropVault Step 7: Player Web App & Custom Component Layer (`apps/web`)
+
+> Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the planning conversation.
+
+---
+
+You are implementing **step 7 (player web application, custom-themed component layer, and the two required custom extension components)** of **DropVault** in `/Users/admin/Projects/DropVault`. Steps 1–6 (workspace, Docker stack, Postgres schema/seed, API, `payments-mock`, all four proof tests, `scripts/verify.sh`, and verify skills) are already committed on `main` (`9b2f216`). Read `AGENTS.md` first and follow every rule in it.
+
+Your job in this step is to replace the health-check placeholder in `apps/web` with the complete player-facing DropVault storefront:
+1. Install React 19-compatible UI/data dependencies in `apps/web`: Mantine v8 (`@mantine/core`, `@mantine/hooks`), `@tanstack/react-query`, `@tanstack/react-query-devtools`, `react-router-dom`, `qrcode` (+ `@types/qrcode`), `lucide-react`, plus Vitest + Testing Library (`vitest`, `jsdom`, `@testing-library/react`, `@testing-library/user-event`, `@testing-library/jest-dom`) for component tests.
+2. Build a **custom-themed Mantine component layer** (`apps/web/src/theme/` and `apps/web/src/components/ui/`) — do **not** ship Mantine's default theme or scatter raw Mantine imports across pages.
+3. Build the **typed API client** (`apps/web/src/api/client.ts`) and **TanStack Query hooks** (`apps/web/src/api/queries.ts`) validating responses with `@dropvault/shared` zod schemas, surfacing `requestId` on every error, and following D6 caching rules (`staleTime` 5s catalog, 2s poll offer stock, 1s poll pending order, `no-store` mutations/auth, devtools in dev only).
+4. Build the **two required custom extension components** (`apps/web/src/components/`):
+   - **`DateTimeRangeFilter.tsx`**: ONE unified opening-time range control picking **from date + time** and **to date + time** together inside the same component panel (no separate time inputs next to a date picker).
+   - **`SerialPicker.tsx`**: keyboard-accessible numbered-stock grid showing `available`, `reserved_by_others`, `reserved_by_me`, and `sold`, with roving `tabIndex`, arrow/Home/End/PageUp/PageDown navigation, and `Enter`/`Space` multi-select.
+5. Implement all player pages & routes:
+   - `/` — Drop catalog with search, combinable filters (multi-select game, multi-select category, price range, multi-select drop state, unified `DateTimeRangeFilter`), sort, pagination, URL query sync, and server-time-synced upcoming drop countdowns.
+   - `/offers/:id` — Offer detail with 2s live stock polling, non-jumping stock meter, opening countdown (blocks reserving before open), pooled quantity selector or numbered `SerialPicker` + **"Any available"** toggle, optional **gift recipient** (`recipientUsername`), and idempotent Reserve (`Idempotency-Key` UUID per attempt, button disabled while pending).
+   - `/orders/:id` — Reservation countdown (non-extendable), **"Proceed to payment"** checkout redirect to `payments-mock` `/pay`, 1s webhook confirmation polling (works visibly with mock provider's `"slow"` mode), confirmed receipt + SVG QR code (hidden from gift buyers), and late-refund / expired / failed states.
+   - `/orders` — My purchases (`buyer` OR confirmed `recipient`): `"Gift to X"` / `"Gift from Y"` labels, buyer gift claim state (`sent / opened / link_expired`, no receipt QR), recipient receipt + QR code, and late-refund banner.
+   - `/gift/:token` — Login-protected gift claim (`/login?next=/gift/:token`), explicit **"Open gift" button** (TanStack mutation, never a `useEffect`), `409 ALREADY_CLAIMED` with link to My purchases, generic `404` invalid/expired state, and `Referrer-Policy: no-referrer` (both `<meta>` and HTTP header on `/gift/*` from `apps/api`).
+   - `/login` — Sign-in form with safe relative `?next=` redirect validation and a Demo Accounts reference panel (`player1..player5` / `player1234`, `admin` / `admin1234`).
+   - `/admin/*` — Role-guarded placeholder stub (blocks non-admins) ready for Step 8 back office.
+6. Add focused Vitest + Testing Library tests in `apps/web/test/` proving `SerialPicker` keyboard navigation & selection, `DateTimeRangeFilter` unified date+time selection & validation, `GiftClaimPage` explicit-button claim (StrictMode safe, `409` vs `404`), and `ApiClient` error/`requestId` parsing.
+7. Rebuild the Docker image (`docker compose up -d --build`) and run the full verification checklist (§9) including `./scripts/verify.sh`.
+
+No back-office CRUD/live-stock/orders pages (Step 8) and no `DECISIONS.md` / full `README.md` rewrite (Step 9) in this step.
+
+---
+
+## 0. Ground rules for this task
+
+- **Minimal, scoped diff.** Touch `apps/web/`, `pnpm-lock.yaml`, `apps/api/src/http/server.ts` (3 lines only: set `Referrer-Policy: no-referrer` header in `spaFallback` when `req.url.startsWith('/gift/')` + 1 unit test in `apps/api/test/`), and `AI_LOG.md`. Do not modify inventory/payment backend logic, DB schema, or proof tests.
+- **Exact backend contract parity.** Read `packages/shared/src/index.ts`, `apps/api/src/routes/catalog.ts`, `apps/api/src/routes/inventory.ts`, `apps/api/src/routes/orders.ts`, and `apps/api/src/routes/auth.ts` before writing frontend code. Key contracts already verified in the backend:
+  - `GET /api/offers` `game` query param filters by **`game.slug`** (NOT `game.id` UUID). Multi-select params (`game`, `category`, `state`) accept comma-separated values or repeated params.
+  - `POST /api/offers/:id/reserve` requires header `Idempotency-Key` (UUID v4) and body `{ quantity }` OR `{ serials }`, plus optional `recipientUsername` (omit when not gifting; never send empty string or both `recipientId` and `recipientUsername`).
+  - `POST /api/orders/:id/checkout` takes no required body and returns `{ paymentId, orderId, amountCents, status, payUrl, expiresAt, serverTime }`; `payments-mock` redirects back to `${PUBLIC_APP_URL}/orders/${orderId}`.
+  - `GET /api/orders` returns orders where viewer is buyer OR confirmed recipient, already viewer-shaped (`viewerRole`, `counterparty`, `receiptId`, `giftClaimStatus`, `refundedLate`). Never fabricate or reveal a receipt for a gift buyer.
+  - `GET /api/receipts/:id` returns `ReceiptDto` (`receiptId`, `qrPayload`, `serials`, `recipient`, `isGift`, `giftedBy`).
+  - `POST /api/gifts/claim` takes `{ token }` and returns `200 ClaimGiftResponse`, `409 ALREADY_CLAIMED`, or `404 GIFT_LINK_INVALID`.
+- **Security & invariants:**
+  - Never confirm a purchase from URL query params or client state — always read order status from `GET /api/orders/:id`.
+  - Validate `?next=` strictly on `/login`: allow only relative paths matching `next.startsWith('/') && !next.startsWith('//') && !next.includes('\\')`; default to `/`.
+  - Set `<meta name="referrer" content="no-referrer" />` in `apps/web/index.html` AND set `Referrer-Policy: no-referrer` in `apps/api/src/http/server.ts` `spaFallback` when `req.url.startsWith('/gift/')`.
+  - Never use `dangerouslySetInnerHTML`.
+- **Docker build check:** Remember `Dockerfile` uses `pnpm install --frozen-lockfile` and copies `apps/web/dist` to `/app/public`. Any packages added to `apps/web/package.json` MUST be installed via `pnpm install` so `pnpm-lock.yaml` stays in sync, and `apps/web/package.json` `"test"` script MUST pass when root `pnpm test` runs.
+- **Verify before claiming.** Run every command in §9 and report actual outputs.
+- **Stop when stuck.** If the same failure occurs twice, stop and report.
+- **Real commit history.** Make small conventional commits as listed in §10. Do not squash, do not push.
+
+---
+
+## 1. Dependencies & Package Setup (`apps/web`)
+
+1. Add dependencies to `apps/web/package.json` (React 19 compatible versions):
+   - `dependencies`:
+     - `@dropvault/shared`: `workspace:*`
+     - `@mantine/core`: `^8.0.0`
+     - `@mantine/hooks`: `^8.0.0`
+     - `@tanstack/react-query`: `^5.66.0`
+     - `lucide-react`: `^0.475.0`
+     - `qrcode`: `^1.5.4`
+     - `react`: `^19.0.0`
+     - `react-dom`: `^19.0.0`
+     - `react-router-dom`: `^7.2.0`
+   - `devDependencies`:
+     - `@tanstack/react-query-devtools`: `^5.66.0`
+     - `@testing-library/jest-dom`: `^6.6.3`
+     - `@testing-library/react`: `^16.2.0`
+     - `@testing-library/user-event`: `^14.6.1`
+     - `@types/qrcode`: `^1.5.5`
+     - `jsdom`: `^26.0.0`
+     - `vitest`: `^3.0.8`
+2. Add `"test": "vitest run"` to `apps/web/package.json` scripts (keeping `dev`, `build`, `typecheck`).
+3. Create `apps/web/vitest.config.ts` (using `jsdom` environment, `@dropvault/source` condition, and setup file `apps/web/test/setup.ts` registering `@testing-library/jest-dom/vitest` and a `window.matchMedia` / `ResizeObserver` shim for Mantine).
+4. Update `apps/web/tsconfig.json` `include` to `["src", "test", "vite.config.ts", "vitest.config.ts"]`.
+5. Update `apps/web/index.html`:
+   - Add `<meta name="referrer" content="no-referrer" />`.
+   - Set `<title>DropVault — Limited In-Game Drops</title>`.
+   - Set dark background color on `html`/`body` in `apps/web/src/theme/global.css` to prevent white flash on load.
+6. Run `pnpm install` so `pnpm-lock.yaml` is cleanly updated.
+
+---
+
+## 2. Custom Mantine Theme & Component Layer
+
+Do **not** ship Mantine's default blue/white look. Build a cohesive **DropVault "Obsidian Vault"** design system:
+
+### 2.1 Theme (`apps/web/src/theme/theme.ts` & `apps/web/src/theme/global.css`)
+- Custom color palettes (10-shade arrays) created with Mantine `createTheme`:
+  - `vault` (deep obsidian/slate surfaces: `#090d16` background, `#111827` surface, `#1a2335` elevated, `#28354d` borders)
+  - `gold` (primary brand accent: `#f59e0b` / `#fbbf24` electric vault gold for primary actions & selected serials)
+  - `cyan` (secondary live-signal accent: `#06b6d4` / `#22d3ee` for live badges, active holds, countdown accents)
+- Force dark color scheme (`defaultColorScheme="dark"`, `forceColorScheme="dark"` on `MantineProvider`).
+- Custom typography: clean geometric sans (`'Inter', 'SF Pro Display', system-ui, sans-serif`) for headings/body + crisp monospace (`'JetBrains Mono', 'SF Mono', ui-monospace, monospace`) for prices, countdowns, serials (`#007`), receipt IDs, and `requestId`s. Apply `font-variant-numeric: tabular-nums` utility class `.dv-tabular` to all counters, prices, and countdowns so numbers never jitter when polling updates.
+- Sharp intentional radii (`radius.sm = 4px`, `radius.md = 8px`, `radius.lg = 12px`), custom focus ring (`outline: 2px solid #fbbf24; outline-offset: 2px`), and Mantine `components` overrides (`Button`, `Card`, `TextInput`, `Select`, `MultiSelect`, `Modal`, `Badge`) so no unstyled default Mantine widget leaks through.
+
+### 2.2 Component Layer (`apps/web/src/components/ui/`)
+Pages import from `src/components/ui/` (and `src/components/`), keeping direct Mantine imports confined to the component layer and layout primitives:
+- `DvButton.tsx` — primary (`gold`), secondary (`outline`), ghost, danger variants; supports `loading` / `disabled`.
+- `DvCard.tsx` — vault surface card with subtle metallic border and optional interactive hover state.
+- `DvBadge.tsx` — semantic badges for drop states (`upcoming`, `live`, `sold_out`, `ended`), order states (`reserved`, `confirmed`, `expired`, `payment_failed`), payment/refund states (`refundedLate`), gift roles (`Gift to ...`, `Gift from ...`), and gift claim states (`sent`, `opened`, `link_expired`).
+- `DvAlert.tsx` — error/warning/info/success callout that accepts an optional `error?: unknown` (extracting `message`, `code`, and `requestId` from `ApiError` and rendering `Request ID: <uuid>` in monospace!).
+- `DvStockMeter.tsx` — segmented horizontal bar + tabular readout (`Available`, `Reserved`, `Sold` out of `Total`) that updates smoothly on 2s polls without layout shift.
+- `DvCountdown.tsx` — server-time-synced live countdown (`targetIso`, `serverTimeIso`, `prefix?`, `onElapsed?`). Computes `offsetMs = Date.parse(serverTimeIso) - Date.now()`, ticks every 500ms, displays `DDd HH:MM:SS` or `MM:SS` in `.dv-tabular`, and invokes `onElapsed` once when remaining time crosses `<= 0`.
+- `DvQrCode.tsx` — renders an accessible, crisp pure `<svg>` QR code directly from `QRCode.create(value, { errorCorrectionLevel: 'M' })` (zero external network requests, zero `dangerouslySetInnerHTML`, white quiet zone around dark modules so real phones can scan it cleanly), with `role="img"` and `aria-label`.
+- `DvFormat.ts` — `formatPrice(cents)`, `formatCategory(cat)`, `formatDateTime(iso)`, `formatSerials(serials)` (`#7`, `#1, #2, #3`).
+- `AppShellLayout.tsx` — sticky header with DropVault wordmark, nav links (**Drops** `/`, **My Purchases** `/orders`, and **Back Office** `/admin` shown ONLY when `user?.role === 'admin'`), and user session indicator (displayName + role badge + Sign out button, or Sign in button).
+
+---
+
+## 3. Typed API Client & TanStack Query (`apps/web/src/api/`)
+
+### 3.1 `apps/web/src/api/client.ts`
+- Define `export class ApiError extends Error` with `readonly status: number`, `readonly code: ErrorCode | 'NETWORK_ERROR' | 'UNEXPECTED_ERROR'`, `readonly requestId: string | null`.
+- Generic `request<T>(path, options, schema)` helper:
+  - Uses `credentials: 'same-origin'`, sets `Accept: application/json`, sets `Content-Type: application/json` when body is provided.
+  - Extracts `x-request-id` header as fallback if response isn't valid `ErrorBody`.
+  - On non-2xx: parses `ErrorBody.safeParse(json)` and throws `new ApiError(res.status, parsed.code, parsed.message, parsed.requestId)`.
+  - On `204`: returns `undefined as T`.
+  - On 2xx: validates JSON with the `@dropvault/shared` zod schema!
+- Typed methods covering all player endpoints:
+  - `getHealth()` → `HealthResponse`
+  - `getMe()` → returns `AuthUser | null` (treats `401` as `null` rather than error)
+  - `login(body: LoginRequest)` → `AuthResponse`
+  - `logout()` → `void`
+  - `getGames()` → `GamesResponse`
+  - `getOffers(params: Partial<CatalogQuery>)` → serializes non-empty params cleanly (`game`, `category`, `state` joined by `,`), returns `CatalogResponse`
+  - `getOffer(id: string)` → `OfferDetailResponse`
+  - `reserveOffer(offerId: string, body: ReserveOfferRequest, idempotencyKey: string)` → sends `Idempotency-Key` header, returns `ReserveOrderResponse`
+  - `checkoutOrder(orderId: string)` → `CheckoutResponse`
+  - `getOrders()` → `MyOrdersResponse`
+  - `getOrder(orderId: string)` → `OrderDetailResponse`
+  - `getReceipt(receiptId: string)` → `ReceiptDto`
+  - `claimGift(token: string)` → `ClaimGiftResponse`
+
+### 3.2 `apps/web/src/api/queries.ts`
+- Query keys factory (`queryKeys.me`, `queryKeys.games`, `queryKeys.offers(filters)`, `queryKeys.offer(id)`, `queryKeys.orders`, `queryKeys.order(id)`, `queryKeys.receipt(id)`).
+- D6 caching settings:
+  - `useGamesQuery`: `staleTime: 5 * 60_000`.
+  - `useOffersQuery(filters)`: `staleTime: 5_000`, `placeholderData: keepPreviousData`.
+  - `useOfferQuery(id)`: `staleTime: 0`, `refetchInterval: 2_000` (live stock poll!).
+  - `useOrderQuery(id)`: `staleTime: 0`, dynamic `refetchInterval: (query) => { const o = query.state.data?.order; if (!o) return false; return o.status === 'reserved' || o.paymentStatus === 'pending' || o.paymentStatus === 'refund_pending' ? 1_000 : false; }`.
+  - `useMeQuery`: `staleTime: 0`, `retry: false`.
+  - `useOrdersQuery`, `useReceiptQuery`: `staleTime: 0`.
+  - `useLoginMutation`, `useLogoutMutation`: clear/invalidate query cache on success so no player data leaks across sessions.
+  - `useReserveMutation`, `useCheckoutMutation`, `useClaimGiftMutation`: invalidate relevant `offer`, `offers`, and `orders` queries on success.
+- Mount `<ReactQueryDevtools initialIsOpen={false} />` in `App.tsx` ONLY when `import.meta.env.DEV` is true.
+
+---
+
+## 4. The Two Required Custom Extension Components
+
+### 4.1 `apps/web/src/components/DateTimeRangeFilter.tsx`
+Must satisfy Task 2.1 & 2.7 strictly: **one control picking from date + time to date + time inside the same component — NO separate time inputs next to a date picker.**
+
+- Props:
+  ```ts
+  export interface DateTimeRangeValue {
+    from?: string; // ISO-8601 UTC string (for CatalogQuery.opensFrom)
+    to?: string;   // ISO-8601 UTC string (for CatalogQuery.opensTo)
+  }
+
+  export interface DateTimeRangeFilterProps {
+    value: DateTimeRangeValue;
+    onChange: (next: DateTimeRangeValue) => void;
+    label?: string;
+  }
+  ```
+- **Single trigger button** on the filter bar (`aria-haspopup="dialog"`, `aria-expanded`): displays formatted range (e.g. `Dec 10, 14:00 → Dec 11, 18:30`) or `"Any opening time"`, plus an inline clear button (`aria-label="Clear opening time filter"`) when active.
+- **Unified Popover panel** (`role="dialog"`, `aria-label="Opening time range"`, closes on `Escape` or outside click):
+  1. **Endpoint switcher** at top of panel: two clickable summary pills — **From** (`date + HH:MM`) and **To** (`date + HH:MM`) — showing which endpoint is currently being edited.
+  2. **Integrated calendar + time picker side-by-side inside the same panel:**
+     - **Calendar grid** (Sun–Sat, prev/next month buttons, day cells highlighting start, end, and in-range days). Clicking a day sets the active endpoint's date (and when editing **From** with no **To** set yet, seamlessly advances focus to **To**).
+     - **Integrated time picker** right inside the same panel for the active endpoint (From or To): clickable Hour (`00`–`23`) and Minute (`00`, `15`, `30`, `45`, plus `+1m`/`-1m` fine stepper or direct select buttons) that update the active endpoint's time immediately in-place.
+  3. **Quick presets** inside the panel: `Next 15m`, `Next 1h`, `Next 24h`, `Next 7d` (computed from current time, filling both From and To).
+  4. **Validation & footer:** if both From and To are set and `from > to`, show inline validation error (`End time must be after start time`) and disable `Apply`. Footer has `Clear` and `Apply` buttons.
+- All local dates/times are presented in the user's local timezone and serialized as valid ISO-8601 strings (`date.toISOString()`) for the API.
+
+### 4.2 `apps/web/src/components/SerialPicker.tsx`
+Must satisfy Task 2.2 & 2.7 strictly: **numbered stock grid showing `available`, `reserved_by_others`, `reserved_by_me`, and `sold`, usable with the keyboard.**
+
+- Props:
+  ```ts
+  export interface SerialPickerProps {
+    units: OfferUnitDto[];
+    selectedSerials: number[];
+    maxSelectable: number;
+    disabled?: boolean;
+    onChange: (nextSerials: number[]) => void;
+  }
+  ```
+- **Visual legend** showing all 4 states with both distinct color AND symbol/label (accessible, not color-only):
+  - `Available` (selectable)
+  - `Selected` (highlighted gold + check)
+  - `Reserved (others)` (amber muted + lock dot, disabled)
+  - `Reserved (yours)` (cyan outline + user dot, disabled)
+  - `Sold` (dark muted + strikethrough, disabled)
+- **Keyboard navigation (roving `tabIndex`):**
+  - Container has `role="grid"` and `aria-label="Numbered serial picker"` with `aria-multiselectable="true"`.
+  - Fixed logical column count (`const COLS = 10` on desktop, responsive CSS grid keeping keyboard math synced with rendered columns — e.g. `10` columns via `grid-template-columns: repeat(10, minmax(0, 1fr))` inside a horizontally scrollable container on narrow mobile screens so `ArrowUp`/`ArrowDown` ALWAYS moves visually one row up/down!).
+  - Every cell button has `tabIndex={index === focusedIndex ? 0 : -1}`, `aria-label="Serial #7, available"` (or `, selected` / `, reserved by others` / `, reserved by you` / `, sold`), and `aria-disabled={unit.state !== 'available' || disabled}`. Notice: disabled/sold cells remain **focusable via arrow keys** (using `aria-disabled="true"` rather than HTML `disabled`) so keyboard navigation never gets trapped or skips around the grid!
+  - Keys handled on grid:
+    - `ArrowRight` / `ArrowLeft`: `±1` (clamped)
+    - `ArrowDown` / `ArrowUp`: `±COLS` (clamped)
+    - `Home` / `End`: first / last unit
+    - `PageDown` / `PageUp`: `±(COLS * 5)` (50 units — fast navigation across 300-serial drops!)
+    - `Enter` / `Space`: if `unit.state === 'available'` and `!disabled`, toggle serial in `selectedSerials` (respecting `maxSelectable`: if already at `maxSelectable` and `maxSelectable === 1`, replace selection smoothly; if `maxSelectable > 1` and full, show polite status hint `"Limit of N serials reached"`).
+  - Moves DOM focus to the active cell button and calls `el.scrollIntoView({ block: 'nearest' })` when arrow keys navigate.
+  - Scrollable viewport (`max-height: 360px`) handles 300+ serial drops cleanly without burying the Reserve button.
+  - Live summary bar below the grid (`aria-live="polite"`) displaying selected serials (`#7, #12 — 2 / 2 selected`) and a `Clear` button.
+
+---
+
+## 5. Player Pages & Routes (`apps/web/src/pages/` & `App.tsx`)
+
+Wire React Router (`BrowserRouter`) inside `AppShellLayout`:
+
+### 5.1 `/` — `CatalogPage.tsx`
+- Reads and writes filter state in URL search params (`q`, `game`, `category`, `state`, `minPrice`, `maxPrice`, `opensFrom`, `opensTo`, `sort`, `page`). Reset `page` to `1` whenever any filter changes.
+- Debounces text search `q` (~250ms) so typing feels instant without spamming `/api/offers`.
+- Filter bar (combinable, all working together):
+  - Text search input (`Search drops or games...`)
+  - Game multi-select (populated from `GET /api/games`; options use `label: game.name`, `value: game.slug`!)
+  - Category multi-select (`Currency Pack`, `Skin`, `Bundle`, `Battle Pass`)
+  - Drop State multi-select (`Upcoming`, `Live`, `Sold Out`, `Ended`)
+  - Price range (`Min $` / `Max $` inputs converted cleanly to `minPriceCents` / `maxPriceCents`, showing inline error if `min > max`)
+  - Opening time: **`<DateTimeRangeFilter />`** (one single control!)
+  - Sort dropdown (`Opens soonest`, `Opens latest`, `Price: low to high`, `Price: high to low`) + `Reset filters` button showing active filter count.
+- Results header: total matches (`Showing 1–24 of 150 drops`) + loading indicator.
+- Offer card grid: each card links to `/offers/:id` and shows:
+  - Game name + category badge + stock type pill (`Pooled` or `Numbered`)
+  - Drop state badge (`upcoming`, `live`, `sold_out`, `ended`)
+  - Title + formatted price
+  - If `upcoming`: live `<DvCountdown>` synced to `catalog.serverTime` (`Opens in 04:52`), triggering catalog invalidation when elapsed!
+  - Compact `<DvStockMeter>` (`available / total`).
+- Pagination controls at bottom.
+- Empty state ("No drops match these filters" + Reset button) and error state (`<DvAlert>` with `requestId`).
+
+### 5.2 `/offers/:id` — `OfferDetailPage.tsx`
+- Polls `useOfferQuery(id)` every **2s**.
+- Header: breadcrumb back to `/`, game + category + stock type + drop state badge, title, description, price per unit, per-player limit, opening/ending timestamps.
+- Live `<DvStockMeter>` (`available`, `reserved`, `sold` of `total`).
+- If `dropState === 'upcoming'`: prominent countdown panel (`Opens in ...`, invalidates `['offer', id]` when elapsed) and disabled reserve controls stating *"Drops cannot be reserved before they open."*
+- If `dropState === 'ended'`: clear ended banner, reserve disabled.
+- If `dropState === 'sold_out'`: clear banner *"Currently sold out — units may return if active reservations expire"* (since 2s polling will flip it back to `live` automatically if a hold expires!).
+- **Purchase / Reserve Panel** (when `live`):
+  - Shows player's usage bar if logged in: `Your limit: X held, Y purchased, Z remaining (max L per player)`.
+  - If logged out: clear CTA button `"Sign in to reserve"` linking to `/login?next=/offers/${id}`.
+  - **Pooled stock:** quantity stepper (`1 .. maxAllowed`), total price readout (`quantity * priceCents`), note that multi-unit reservations are all-or-nothing.
+  - **Numbered stock:** mode segmented control:
+    - **"Pick serial(s)"**: renders `<SerialPicker />` with `units`, `selectedSerials`, `maxSelectable` (if gifting, allow up to `offer.perPlayerLimit` since recipient limit applies; if buying for self, `Math.min(offer.perPlayerLimit, myUsage.remainingLimit)`).
+    - **"Any available"**: quantity stepper (`1 .. maxAllowed`), sends `{ quantity }` without `serials`.
+  - **Gift option:** checkbox `"Buy as a gift for another player"` → reveals `Recipient username` input (e.g. `player2`, helper text: *"Counts toward the recipient's purchase limit, not yours. A one-time claim link is issued after payment confirmation."*).
+  - **Idempotent Reserve button:**
+    - Maintains a `ref` / state `attemptKey` UUID (`crypto.randomUUID()`). Generated once per reserve intent, **reused** if the user retries the exact same failed/busy request, and regenerated whenever selection/quantity/recipient changes or a new reservation succeeds.
+    - Button is **disabled while `reserveMutation.isPending`** (prevents double-click holds — F10).
+    - On success (`201`/`200`): navigate straight to `/orders/${res.orderId}`.
+    - On error (`SOLD_OUT`, `SERIAL_TAKEN`, `LIMIT_EXCEEDED`, `NOT_LIVE`, `VALIDATION_FAILED`, `SERVER_BUSY`): display `<DvAlert>` with clear message + `requestId`, and refetch offer stock immediately so taken serials update right away.
+
+### 5.3 `/orders/:id` — `OrderDetailPage.tsx`
+- Requires auth (if `me` is null after loading, redirect to `/login?next=/orders/${id}`).
+- Polls `useOrderQuery(id)` every **1s** while `status === 'reserved' || paymentStatus === 'pending' || paymentStatus === 'refund_pending'`.
+- Displays order header (offer title link, game, quantity or `#serials`, total amount, role badge: `Self` / `Gift to @user` / `Gift from @user`, order status badge).
+- **State-specific panels:**
+  - **`reserved`:**
+    - Live `<DvCountdown targetIso={order.expiresAt} serverTimeIso={data.serverTime} />` showing time remaining (with note *"Reservations cannot be extended; unpaid units return to stock when the timer ends."*).
+    - If `paymentStatus === 'pending'`: info banner *"Payment submitted — waiting for signed payment webhook confirmation…"* (this makes `"slow"` mode on `payments-mock` visibly wait for the webhook!).
+    - **"Proceed to payment"** button (calls `POST /api/orders/:id/checkout`, disabled while pending, then `window.location.assign(res.payUrl)`).
+  - **`confirmed`:**
+    - If `viewerRole === 'self' || viewerRole === 'recipient'` AND `order.receiptId`:
+      - Fetches `useReceiptQuery(order.receiptId)` and renders the **Receipt Card**: unguessable `receiptId` (with copy button), `<DvQrCode value={receipt.qrPayload} />`, recipient name, confirmed timestamp, serials/quantity, and `"Gifted by ..."` when `isGift`.
+    - If `viewerRole === 'buyer'` (gift sent by current user):
+      - Renders **Gift Delivery Status Card**: recipient info (`Gift to <displayName> (@username)`), claim status badge (`Link sent` / `Opened` + `giftClaimedAt` / `Link expired`), note explaining where the mock claim link is logged (`docker compose logs api | grep gift.link_issued`), and **NO receipt ID or QR code**.
+  - **`expired` with `refundedLate === true`:**
+    - Prominent warning banner:
+      - If `paymentStatus === 'refunded'`: *"Payment arrived after your reservation expired — refunded."*
+      - If `paymentStatus === 'refund_pending'`: *"Payment arrived after your reservation expired — automatic refund in progress…"*
+    - Note: no receipt issued and your purchase limit was not consumed.
+  - **`expired` (no late payment):** *"Reservation expired — units returned to stock."* + link back to `/offers/${order.offerId}`.
+  - **`payment_failed`:** *"Payment failed — units returned to stock."* + link back to `/offers/${order.offerId}`.
+- On `404`: clear `"Order not found"` screen with `<DvAlert>` showing `requestId` and link back to `/orders`.
+
+### 5.4 `/orders` — `MyPurchasesPage.tsx`
+- Requires auth (redirect to `/login?next=/orders` if unauthenticated).
+- Calls `useOrdersQuery()`.
+- Optional client-side quick filter tabs (`All`, `Confirmed`, `Active holds`, `Gifts`).
+- Renders list/cards of `MyOrderDto`:
+  - Offer title, game name, quantity or serials (`#7`), created/confirmed time, total price, status badge.
+  - Role pill: `"Gift to <displayName> (@username)"` (`buyer`) or `"Gift from <displayName> (@username)"` (`recipient`).
+  - For `buyer` of confirmed gift: shows gift claim badge (`Link sent`, `Opened`, `Link expired`), **no receipt QR**.
+  - For `expired` + `refundedLate`: inline banner *"Payment arrived after your reservation expired — refunded"*.
+  - For `reserved`: shows `<DvCountdown>` + `"Finish checkout"` link to `/orders/${order.id}`.
+  - For confirmed `self` or `recipient` (`order.receiptId !== null`): `"View receipt & QR"` button opening a modal (or navigating to `/orders/${order.id}`) displaying `receiptId` and `<DvQrCode />`.
+- Empty state with link to browse drops (`/`).
+
+### 5.5 `/gift/:token` — `GiftClaimPage.tsx`
+- Must strictly enforce F2 / F3 / #8:
+  - Wait for `useMeQuery()` to resolve. If unauthenticated, redirect to `/login?next=${encodeURIComponent('/gift/' + token)}`.
+  - Once authenticated, render a centered Gift Card showing `"You received a DropVault gift"` and an explicit **"Open gift"** `<DvButton>` wired to `useClaimGiftMutation()` (`POST /api/gifts/claim { token }`).
+  - **NEVER** call `claimGift` inside a `useEffect` (StrictMode double-invokes effects and would consume/conflict the single-use token!).
+  - Button is disabled while `mutation.isPending`.
+  - On `200 ClaimGiftResponse`: render the unlocked gift details (`offerTitle`, `gameName`, `giftedBy`, quantity/serials, `receiptId`, `<DvQrCode value={res.receipt.qrPayload} />`, and button to `/orders`).
+  - On `409 ALREADY_CLAIMED`: render info panel *"You have already opened this gift. Your receipt and QR code are available in My Purchases."* with a primary button to `/orders`.
+  - On `404 GIFT_LINK_INVALID` (wrong user, expired, or invalid token): render generic error panel *"This gift link is invalid, expired, or belongs to a different account."* with `<DvAlert>` showing `requestId` (never leaking token existence).
+
+### 5.6 `/login` — `LoginPage.tsx`
+- Reads `next` from URL search params; validates strictly (`isSafeNextPath`: starts with `/`, does not start with `//`, no backslashes; fallback `/`).
+- If already logged in, redirects to `safeNext`.
+- Username + password form calling `useLoginMutation()`. Shows `<DvAlert>` on `401 INVALID_CREDENTIALS` (with `requestId`).
+- Includes a **"Demo accounts"** card listing `player1`–`player5` (password `player1234`) and `admin` (password `admin1234`) with one-click fill buttons (fills form fields so reviewer can inspect or click Sign in immediately).
+
+### 5.7 `/admin/*` — `AdminPlaceholderPage.tsx`
+- Role guard: if not logged in → redirect to `/login?next=/admin`; if `user.role !== 'admin'` → render `"403 — Admin access required"` screen with link to `/`.
+- If `user.role === 'admin'`: minimal placeholder card (`"Back office UI is implemented in Step 8"`) so the `/admin` nav route exists cleanly without broken 404s.
+
+---
+
+## 6. `Referrer-Policy: no-referrer` on `/gift/*` in `apps/api/src/http/server.ts`
+
+In `apps/api/src/http/server.ts` inside `spaFallback`:
+```ts
+spaFallback: (req, reply) => {
+  reply.header('Cache-Control', 'no-cache');
+  if (req.url === '/gift' || req.url.startsWith('/gift/')) {
+    reply.header('Referrer-Policy', 'no-referrer');
+  }
+  return reply.sendFile('index.html');
+},
+```
+Add 1 focused test in `apps/api/test/` verifying `GET /gift/some-token` returns `Referrer-Policy: no-referrer` when `WEB_DIST_DIR` is enabled.
+
+---
+
+## 7. Frontend Unit & Component Tests (`apps/web/test/`)
+
+Write crisp, deterministic tests (Vitest + Testing Library + `userEvent`):
+1. `apps/web/test/serial-picker.test.tsx`:
+   - Renders all 4 states (`available`, `reserved_by_others`, `reserved_by_me`, `sold`).
+   - Keyboard navigation: `ArrowRight`, `ArrowDown` (moves by column count), `ArrowLeft`, `ArrowUp`, `Home`, `End`, `Enter`/`Space` toggles available serial and does NOT select `sold` or `reserved_by_others` or `reserved_by_me`.
+   - Enforces `maxSelectable`.
+2. `apps/web/test/date-time-range-filter.test.tsx`:
+   - Opens unified popover from a single trigger button.
+   - Picks start date + start time and end date + end time inside the same popover, applies, and verifies ISO-8601 `from`/`to` emitted to `onChange`.
+   - Shows validation error and blocks apply when `to < from`.
+   - Clear resets range to `{}`.
+3. `apps/web/test/gift-claim-page.test.tsx`:
+   - Renders inside `<StrictMode>` while authenticated: verifies `POST /api/gifts/claim` is **NOT** called on mount (0 calls before clicking).
+   - Clicking **"Open gift"** fires `POST /api/gifts/claim` once and renders the receipt ID + SVG QR code on `200`.
+   - Handles `409 ALREADY_CLAIMED` (shows My purchases link) and `404 GIFT_LINK_INVALID` (shows generic invalid message + `requestId`).
+   - Redirects to `/login?next=%2Fgift%2F<token>` when unauthenticated.
+4. `apps/web/test/api-client.test.ts`:
+   - Parses `ErrorBody` into `ApiError` with `code`, `message`, `requestId`.
+   - `getOffers` serializes `game` slugs, `category`, `state`, `minPriceCents`, `maxPriceCents`, `opensFrom`, `opensTo` correctly.
+
+---
+
+## 8. `AI_LOG.md`
+
+Append this prompt verbatim to `AI_LOG.md` in chronological order.
+
+---
+
+## 9. Verification Checklist (run all and report actual outputs)
+
+1. `pnpm typecheck` — passes across all 5 packages (`@dropvault/web` included).
+2. `pnpm test` — all unit & integration tests pass across `@dropvault/api`, `@dropvault/payments-mock`, and `@dropvault/web`.
+3. `pnpm format:check` — all tracked files pass Prettier.
+4. `pnpm --filter @dropvault/web build` — clean Vite production build with source maps (`dist/` generated without warnings/errors).
+5. Rebuild and restart the Docker stack:
+   ```bash
+   docker compose up -d --build
+   curl -fsS http://localhost:8080/api/health
+   curl -fsSI http://localhost:8080/gift/test-token | grep -i referrer-policy
+   ```
+   Confirm `Referrer-Policy: no-referrer` is present on `/gift/test-token`, and confirm `http://localhost:8080/` serves the built SPA HTML (`Cache-Control: no-cache`) and `/assets/*` serves `immutable`.
+6. Run `./scripts/verify.sh` — confirm all 5 proof KPIs still pass (`clockOffsetMs(after)=0`).
+7. Quick end-to-end smoke check against `http://localhost:8080` (manual or Playwright/curl spot-check): catalog loads 150 seeded offers, login works, reserve → checkout → mock pay `"slow"` → `/orders/:id` polls and confirms with QR receipt, gift flow logs `gift.link_issued` and `/gift/:token` requires login + button click.
+
+---
+
+## 10. Commit Plan (real commits, conventional messages, do not squash, do not push)
+
+1. `feat(web): add Mantine v8 custom theme, component layer, and typed API client`
+2. `feat(web): add custom DateTimeRangeFilter and keyboard-accessible SerialPicker components`
+3. `feat(web): implement catalog, offer detail, checkout/order status, My purchases, and gift claim pages`
+4. `feat(api): send Referrer-Policy no-referrer on /gift/* SPA fallback`
+5. `test(web): add component and API client tests for SerialPicker, DateTimeRangeFilter, and GiftClaimPage`
+6. `docs(ai-log): append step 7 prompt`
+
+When you finish implementation, validate it with using /test-audit
+````
