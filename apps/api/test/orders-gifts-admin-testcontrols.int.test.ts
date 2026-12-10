@@ -629,6 +629,70 @@ describe.skipIf(!databaseUrl)(
         expect(filteredOrders.total).toBe(1);
         expect(filteredOrders.items[0]?.id).toBe(giftLate.orderId);
 
+        // Self-purchase viewerRole: 'self', receipt access, and unrelated-player 404 on GET /api/orders/:id
+        const p3CookieFresh = await login(app, 'player3', 'player1234');
+        const selfOrder = ReserveOrderResponse.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/offers/${offer.id}/reserve`,
+              cookies: { [SESSION_COOKIE_NAME]: p3CookieFresh },
+              headers: { 'idempotency-key': randomUUID() },
+              payload: { serials: [4] },
+            })
+          ).json(),
+        );
+        expect(selfOrder.isGift).toBe(false);
+        const p3SelfBefore = OrderDetailResponse.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/orders/${selfOrder.orderId}`,
+              cookies: { [SESSION_COOKIE_NAME]: p3CookieFresh },
+            })
+          ).json(),
+        ).order;
+        expect(p3SelfBefore.viewerRole).toBe(OrderViewerRole.SELF);
+        expect(p3SelfBefore.counterparty).toBeNull();
+        expect(p3SelfBefore.receiptId).toBeNull();
+        expect(p3SelfBefore.giftClaimStatus).toBeNull();
+
+        const p1OnP3Order = await app.inject({
+          method: 'GET',
+          url: `/api/orders/${selfOrder.orderId}`,
+          cookies: { [SESSION_COOKIE_NAME]: p1CookieFresh },
+        });
+        expect(p1OnP3Order.statusCode).toBe(404);
+
+        const selfPay = CheckoutResponse.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/orders/${selfOrder.orderId}/checkout`,
+              cookies: { [SESSION_COOKIE_NAME]: p3CookieFresh },
+            })
+          ).json(),
+        );
+        await sendSignedWebhook(app, {
+          eventId: `evt_self_${randomUUID()}`,
+          type: WebhookEventType.PAYMENT_SUCCEEDED,
+          paymentId: selfPay.paymentId,
+          amountCents: selfPay.amountCents,
+        });
+
+        const p3SelfAfter = OrderDetailResponse.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/orders/${selfOrder.orderId}`,
+              cookies: { [SESSION_COOKIE_NAME]: p3CookieFresh },
+            })
+          ).json(),
+        ).order;
+        expect(p3SelfAfter.viewerRole).toBe(OrderViewerRole.SELF);
+        expect(p3SelfAfter.receiptId).toMatch(/^rcpt_/);
+        expect(p3SelfAfter.giftClaimStatus).toBeNull();
+
         // 5. Test controls: auth, clock get/advance/reset WARN logs, players, invariants
         expect((await app.inject({ method: 'GET', url: '/__test/clock' })).statusCode).toBe(401);
         expect(
@@ -720,7 +784,11 @@ describe.skipIf(!databaseUrl)(
     it('does not mount /__test/* routes when TEST_CONTROLS=false', async () => {
       const clock = new ControllableClock();
       const app = buildServer({
-        config: makeConfig(dbUrl, { TEST_CONTROLS: false, TEST_CONTROL_TOKEN: undefined }),
+        config: makeConfig(dbUrl, {
+          LOG_LEVEL: 'silent',
+          TEST_CONTROLS: false,
+          TEST_CONTROL_TOKEN: undefined,
+        }),
         pool,
         clock,
         version: '0.1.0',

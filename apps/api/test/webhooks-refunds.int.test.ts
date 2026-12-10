@@ -13,7 +13,7 @@ import {
   WebhookEventType,
 } from '@dropvault/shared';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SESSION_COOKIE_NAME } from '../src/auth/sessions.js';
 import { ControllableClock } from '../src/clock.js';
 import type { AppConfig } from '../src/config.js';
@@ -68,6 +68,7 @@ describe.skipIf(!databaseUrl)('Webhooks & auto-refund integration', () => {
   let adminPool: pg.Pool;
   let pool: pg.Pool;
   let dbUrl: string;
+  const createdOfferIds: string[] = [];
 
   beforeAll(async () => {
     adminPool = new pg.Pool({ connectionString: databaseUrl });
@@ -79,6 +80,27 @@ describe.skipIf(!databaseUrl)('Webhooks & auto-refund integration', () => {
     pool = createPool({ DATABASE_URL: dbUrl, DB_POOL_MAX: 20 });
     await runMigrations(pool, migrationsDir);
     await seedDatabase(pool, new ControllableClock());
+  });
+
+  afterEach(async () => {
+    if (createdOfferIds.length === 0) return;
+    const ids = createdOfferIds.splice(0);
+    await pool.query(
+      `DELETE FROM webhook_events WHERE payment_id IN (SELECT p.id FROM payments p JOIN orders o ON o.id = p.order_id WHERE o.offer_id = ANY($1::uuid[]))`,
+      [ids],
+    );
+    await pool.query(
+      `DELETE FROM payments WHERE order_id IN (SELECT id FROM orders WHERE offer_id = ANY($1::uuid[]))`,
+      [ids],
+    );
+    await pool.query(
+      `DELETE FROM gift_claims WHERE order_id IN (SELECT id FROM orders WHERE offer_id = ANY($1::uuid[]))`,
+      [ids],
+    );
+    await pool.query('DELETE FROM units WHERE offer_id = ANY($1::uuid[])', [ids]);
+    await pool.query('DELETE FROM player_offer_usage WHERE offer_id = ANY($1::uuid[])', [ids]);
+    await pool.query('DELETE FROM orders WHERE offer_id = ANY($1::uuid[])', [ids]);
+    await pool.query('DELETE FROM offers WHERE id = ANY($1::uuid[])', [ids]);
   });
 
   afterAll(async () => {
@@ -125,7 +147,9 @@ describe.skipIf(!databaseUrl)('Webhooks & auto-refund integration', () => {
       },
     });
     expect(res.statusCode).toBe(201);
-    return OfferSummaryDto.parse(res.json());
+    const created = OfferSummaryDto.parse(res.json());
+    createdOfferIds.push(created.id);
+    return created;
   }
 
   function sendSignedWebhook(
@@ -499,13 +523,7 @@ describe.skipIf(!databaseUrl)('Webhooks & auto-refund integration', () => {
         payload: { ms: 420_000 },
       });
       expect(advRes.statusCode).toBe(200);
-      expect((advRes.json() as { expiredCount: number }).expiredCount).toBeGreaterThanOrEqual(1);
-      const orderAAfterAdvance = (
-        await pool.query<{ status: string }>('SELECT status FROM orders WHERE id = $1', [
-          orderA.orderId,
-        ])
-      ).rows[0]!;
-      expect(orderAAfterAdvance.status).toBe('expired');
+      expect((advRes.json() as { expiredCount: number }).expiredCount).toBe(1);
 
       // Player B reserves and confirms serial #1
       const orderB = ReserveOrderResponse.parse(
@@ -558,8 +576,8 @@ describe.skipIf(!databaseUrl)('Webhooks & auto-refund integration', () => {
 
       const workers = getServerWorkers(app)!;
       const refundRun = await workers.refundWorker.processPendingOnce();
-      expect(refundRun.failed).toBe(0);
-      expect(refundRun.refunded).toBeGreaterThanOrEqual(1);
+      expect(refundRun).toEqual({ processed: 1, refunded: 1, failed: 0 });
+      expect(mockRefundProvider.refundPayment).toHaveBeenCalledTimes(1);
       expect(mockRefundProvider.refundPayment).toHaveBeenCalledWith(
         expect.objectContaining({ paymentId: payA.paymentId, amountCents: payA.amountCents }),
       );
@@ -579,6 +597,69 @@ describe.skipIf(!databaseUrl)('Webhooks & auto-refund integration', () => {
         headers: { 'x-test-token': TEST_TOKEN },
       });
       expect(OfferInvariantsResponse.parse(invRes.json()).ok).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('releases reserved units immediately when late payment.succeeded arrives after expires_at before sweeper runs', async () => {
+    const clock = new ControllableClock();
+    const app = buildServer({ config: makeConfig(dbUrl), pool, clock, version: '0.1.0' });
+
+    try {
+      const adminCookie = await login(app, 'admin', 'admin1234');
+      const p1Cookie = await login(app, 'player1', 'player1234');
+      const offer = await createLiveNumberedOffer(app, adminCookie, clock, 2);
+
+      const order = ReserveOrderResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/offers/${offer.id}/reserve`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+            headers: { 'idempotency-key': randomUUID() },
+            payload: { serials: [1] },
+          })
+        ).json(),
+      );
+      const payment = CheckoutResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/orders/${order.orderId}/checkout`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+          })
+        ).json(),
+      );
+
+      // Advance clock past TTL WITHOUT running sweeper
+      clock.advance(420_000);
+
+      const whRes = await sendSignedWebhook(app, {
+        eventId: `evt_before_sweeper_${randomUUID()}`,
+        type: WebhookEventType.PAYMENT_SUCCEEDED,
+        paymentId: payment.paymentId,
+        amountCents: payment.amountCents,
+      });
+      expect(whRes.statusCode).toBe(200);
+      expect(WebhookAckResponse.parse(whRes.json()).result).toBe(WebhookEventResult.LATE_REFUND);
+
+      const orderRow = (
+        await pool.query<{ status: string }>('SELECT status FROM orders WHERE id = $1', [
+          order.orderId,
+        ])
+      ).rows[0]!;
+      expect(orderRow.status).toBe('expired');
+
+      const invRes = await app.inject({
+        method: 'GET',
+        url: `/__test/invariants/${offer.id}`,
+        headers: { 'x-test-token': TEST_TOKEN },
+      });
+      const inv = OfferInvariantsResponse.parse(invRes.json());
+      expect(inv.ok).toBe(true);
+      expect(inv.counters).toEqual({ total: 2, available: 2, reserved: 0, sold: 0 });
+      expect(inv.recomputed.usageHeld).toBe(0);
     } finally {
       await app.close();
     }

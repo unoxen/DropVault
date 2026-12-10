@@ -164,4 +164,46 @@ describe('ReservationSweeper unit behavior', () => {
     await stopPromise;
     expect(resolved).toBe(true);
   });
+
+  it('serializes two concurrent sweepNow() callers sequentially without overlapping runs', async () => {
+    const clock = new ControllableClock();
+    const firstGate = createDeferred<{ rows: Array<{ id: string }> }>();
+    let activeRuns = 0;
+    let maxConcurrentRuns = 0;
+    let callIdx = 0;
+
+    const pool = {
+      query: vi.fn(async () => {
+        callIdx += 1;
+        activeRuns += 1;
+        maxConcurrentRuns = Math.max(maxConcurrentRuns, activeRuns);
+        try {
+          if (callIdx === 1) {
+            return await firstGate.promise;
+          }
+          return { rows: [] };
+        } finally {
+          activeRuns -= 1;
+        }
+      }),
+    } as unknown as pg.Pool;
+
+    const sweeper = new ReservationSweeper({
+      pool,
+      clock,
+      logger: { info: vi.fn(), error: vi.fn() },
+    });
+
+    const p1 = sweeper.sweepNow();
+    const p2 = sweeper.sweepNow();
+
+    await Promise.resolve();
+    expect(callIdx).toBe(1);
+    expect(maxConcurrentRuns).toBe(1);
+
+    firstGate.resolve({ rows: [] });
+    await Promise.all([p1, p2]);
+    expect(callIdx).toBe(2);
+    expect(maxConcurrentRuns).toBe(1);
+  });
 });

@@ -1,7 +1,11 @@
 import type pg from 'pg';
 import { describe, expect, it, vi } from 'vitest';
 import { ControllableClock } from '../src/clock.js';
-import { RefundWorker, type RefundProviderClient } from '../src/jobs/refunds.js';
+import {
+  HttpRefundProviderClient,
+  RefundWorker,
+  type RefundProviderClient,
+} from '../src/jobs/refunds.js';
 
 describe('RefundWorker unit behavior', () => {
   it('never holds a pool client during provider HTTP call, marks refunded on success, and retries after provider failure', async () => {
@@ -78,5 +82,53 @@ describe('RefundWorker unit behavior', () => {
       'http:refund:pay-1:attempt2',
       'db:update_refunded',
     ]);
+  });
+
+  it('HttpRefundProviderClient sends required headers/body and validates ProviderRefundResponse', async () => {
+    const fetchCalls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchStub = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      fetchCalls.push({ url: String(url), init: init ?? {} });
+      return new Response(JSON.stringify({ refundRef: 'ref_http_1', status: 'refunded' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = fetchStub as typeof fetch;
+    try {
+      const client = new HttpRefundProviderClient({
+        baseUrl: 'http://payments-mock:4000/',
+        apiKey: 'secret-provider-key-32-characters!!',
+      });
+      const res = await client.refundPayment({
+        paymentId: '11111111-1111-4111-8111-111111111111',
+        amountCents: 2500,
+        requestId: 'req-123',
+      });
+      expect(res).toEqual({ refundRef: 'ref_http_1' });
+      expect(fetchCalls).toHaveLength(1);
+      expect(fetchCalls[0]!.url).toBe('http://payments-mock:4000/refunds');
+      expect(fetchCalls[0]!.init.headers).toEqual({
+        'content-type': 'application/json',
+        'x-api-key': 'secret-provider-key-32-characters!!',
+        'idempotency-key': '11111111-1111-4111-8111-111111111111',
+        'x-request-id': 'req-123',
+      });
+      expect(fetchCalls[0]!.init.body).toBe(
+        JSON.stringify({ paymentId: '11111111-1111-4111-8111-111111111111', amountCents: 2500 }),
+      );
+
+      fetchStub.mockResolvedValueOnce(new Response('bad gateway', { status: 502 }));
+      await expect(
+        client.refundPayment({
+          paymentId: '11111111-1111-4111-8111-111111111111',
+          amountCents: 2500,
+          requestId: 'req-124',
+        }),
+      ).rejects.toThrow('HTTP 502');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

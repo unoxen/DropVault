@@ -267,7 +267,17 @@ describe.skipIf(!databaseUrl)('Inventory reserve & checkout integration', () => 
       expect(r3.statusCode).toBe(200);
       expect(ReserveOrderResponse.parse(r3.json()).orderId).toBe(o1.orderId);
 
-      // Reusing same Idempotency-Key on different offer -> 409 CONFLICT
+      // Reusing same Idempotency-Key on different offer or different quantity -> 409 CONFLICT
+      const sameOfferDiffQty = await app.inject({
+        method: 'POST',
+        url: `/api/offers/${livePooled.id}/reserve`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+        headers: { 'idempotency-key': idemKey },
+        payload: { quantity: 2 },
+      });
+      expect(sameOfferDiffQty.statusCode).toBe(409);
+      expect(ErrorBody.parse(sameOfferDiffQty.json()).code).toBe(ErrorCode.CONFLICT);
+
       const otherPooled = await createOffer(app, adminCookie, clock, {
         title: 'Other Pooled',
         stockType: 'pooled',
@@ -496,6 +506,54 @@ describe.skipIf(!databaseUrl)('Inventory reserve & checkout integration', () => 
         expect(invRes.statusCode).toBe(200);
         expect(OfferInvariantsResponse.parse(invRes.json()).ok).toBe(true);
       }
+
+      // Parallel pooled stock oversell: 10 distinct players racing for 3 pooled units
+      const pooledRaceOffer = await createOffer(app, adminCookie, clock, {
+        title: 'Pooled Parallel Oversell',
+        stockType: 'pooled',
+        totalStock: 3,
+        perPlayerLimit: 1,
+      });
+      const tenPlayersRes = await app.inject({
+        method: 'POST',
+        url: '/__test/players',
+        headers: { 'x-test-token': TEST_TOKEN },
+        payload: { count: 10, prefix: 'pooled_race' },
+      });
+      expect(tenPlayersRes.statusCode).toBe(201);
+      const tenCookies = (
+        tenPlayersRes.json() as { players: Array<{ cookie: string }> }
+      ).players.map((p) => p.cookie.split('=')[1]!);
+
+      const pooledRaceResults = await Promise.all(
+        tenCookies.map((cookie) =>
+          app.inject({
+            method: 'POST',
+            url: `/api/offers/${pooledRaceOffer.id}/reserve`,
+            cookies: { [SESSION_COOKIE_NAME]: cookie },
+            headers: { 'idempotency-key': randomUUID() },
+            payload: { quantity: 1 },
+          }),
+        ),
+      );
+      expect(pooledRaceResults.filter((r) => r.statusCode === 201)).toHaveLength(3);
+      expect(
+        pooledRaceResults.filter(
+          (r) => r.statusCode === 409 && ErrorBody.parse(r.json()).code === ErrorCode.SOLD_OUT,
+        ),
+      ).toHaveLength(7);
+
+      const pooledRaceInv = OfferInvariantsResponse.parse(
+        (
+          await app.inject({
+            method: 'GET',
+            url: `/__test/invariants/${pooledRaceOffer.id}`,
+            headers: { 'x-test-token': TEST_TOKEN },
+          })
+        ).json(),
+      );
+      expect(pooledRaceInv.ok).toBe(true);
+      expect(pooledRaceInv.counters).toEqual({ total: 3, available: 0, reserved: 3, sold: 0 });
     } finally {
       await app.close();
     }
