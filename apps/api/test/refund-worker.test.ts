@@ -127,8 +127,68 @@ describe('RefundWorker unit behavior', () => {
           requestId: 'req-124',
         }),
       ).rejects.toThrow('HTTP 502');
+
+      // Malformed provider response fails schema validation
+      fetchStub.mockResolvedValueOnce(
+        new Response(JSON.stringify({ refundRef: '', status: 'pending' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      await expect(
+        client.refundPayment({
+          paymentId: '11111111-1111-4111-8111-111111111111',
+          amountCents: 2500,
+          requestId: 'req-125',
+        }),
+      ).rejects.toThrow();
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('triggerSoon() runs tick only when started and stop() awaits in-flight work', async () => {
+    const clock = new ControllableClock();
+    let resolveQuery!: (v: { rows: unknown[] }) => void;
+    let queryCount = 0;
+
+    const pool = {
+      query: vi.fn(async () => {
+        queryCount += 1;
+        return new Promise<{ rows: unknown[] }>((res) => {
+          resolveQuery = res;
+        });
+      }),
+    } as unknown as pg.Pool;
+
+    const worker = new RefundWorker({
+      pool,
+      clock,
+      provider: { refundPayment: vi.fn() },
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      intervalMs: 60_000,
+    });
+
+    // Not started -> triggerSoon is a no-op
+    worker.triggerSoon();
+    await new Promise((r) => setImmediate(r));
+    expect(queryCount).toBe(0);
+
+    // Started -> triggerSoon schedules tick, and stop() waits for in-flight query
+    worker.start();
+    worker.triggerSoon();
+    await new Promise((r) => setImmediate(r));
+    expect(queryCount).toBe(1);
+
+    let stopped = false;
+    const stopPromise = worker.stop().then(() => {
+      stopped = true;
+    });
+    await Promise.resolve();
+    expect(stopped).toBe(false);
+
+    resolveQuery({ rows: [] });
+    await stopPromise;
+    expect(stopped).toBe(true);
   });
 });

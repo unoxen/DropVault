@@ -12,12 +12,13 @@ import {
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SESSION_COOKIE_NAME } from '../src/auth/sessions.js';
-import { ControllableClock } from '../src/clock.js';
+import { ControllableClock, type Clock } from '../src/clock.js';
 import type { AppConfig } from '../src/config.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createPool } from '../src/db/pool.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { buildServer } from '../src/http/server.js';
+import { signWebhookHeader } from '../src/payments/signing.js';
 
 const databaseUrl = process.env.DATABASE_URL;
 const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
@@ -554,6 +555,228 @@ describe.skipIf(!databaseUrl)('Inventory reserve & checkout integration', () => 
       );
       expect(pooledRaceInv.ok).toBe(true);
       expect(pooledRaceInv.counters).toEqual({ total: 3, available: 0, reserved: 3, sold: 0 });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('enforces exact window/expiry boundaries, recipient lookup errors, serial/recipient idempotency mismatches, numbered SOLD_OUT, and checkout CONFLICT states', async () => {
+    let fixedNowMs = new Date('2027-03-01T12:00:00.000Z').getTime();
+    const fixedClock: Clock = {
+      now: () => new Date(fixedNowMs),
+      offsetMs: () => 0,
+    };
+    const app = buildServer({
+      config: makeConfig(dbUrl),
+      pool,
+      clock: fixedClock,
+      version: '0.1.0',
+    });
+
+    try {
+      const adminCookie = await login(app, 'admin', 'admin1234');
+      const p1Cookie = await login(app, 'player1', 'player1234');
+      const p2Cookie = await login(app, 'player2', 'player1234');
+      const gameId = (await pool.query<{ id: string }>('SELECT id FROM games LIMIT 1')).rows[0]!.id;
+
+      // Create numbered offer whose opensAt is exact fixedNowMs and endsAt is fixedNowMs + 60_000
+      const opensAtIso = new Date(fixedNowMs).toISOString();
+      const endsAtIso = new Date(fixedNowMs + 60_000).toISOString();
+      const offer = OfferSummaryDto.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: '/api/admin/offers',
+            cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+            payload: {
+              gameId,
+              title: 'Boundary Offer',
+              description: 'Exact boundary check',
+              category: 'skin',
+              priceCents: 1500,
+              stockType: 'numbered',
+              totalStock: 3,
+              perPlayerLimit: 3,
+              opensAt: opensAtIso,
+              endsAt: endsAtIso,
+            },
+          })
+        ).json(),
+      );
+
+      // Unknown recipientUsername / recipientId -> 400 VALIDATION_FAILED
+      const badUsername = await app.inject({
+        method: 'POST',
+        url: `/api/offers/${offer.id}/reserve`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+        headers: { 'idempotency-key': randomUUID() },
+        payload: { quantity: 1, recipientUsername: 'no_such_player' },
+      });
+      expect(badUsername.statusCode).toBe(400);
+      expect(ErrorBody.parse(badUsername.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+
+      const badUserId = await app.inject({
+        method: 'POST',
+        url: `/api/offers/${offer.id}/reserve`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+        headers: { 'idempotency-key': randomUUID() },
+        payload: { quantity: 1, recipientId: randomUUID() },
+      });
+      expect(badUserId.statusCode).toBe(400);
+      expect(ErrorBody.parse(badUserId.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+
+      // Exact opensAt boundary (now === opensAt) -> 201
+      const serialKey = randomUUID();
+      const rOpen = await app.inject({
+        method: 'POST',
+        url: `/api/offers/${offer.id}/reserve`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+        headers: { 'idempotency-key': serialKey },
+        payload: { serials: [1] },
+      });
+      expect(rOpen.statusCode).toBe(201);
+      const ord1 = ReserveOrderResponse.parse(rOpen.json());
+
+      // Idempotency mismatch on serials ([1] vs [2]) and recipientUsername (self vs player2) -> 409 CONFLICT
+      const diffSerial = await app.inject({
+        method: 'POST',
+        url: `/api/offers/${offer.id}/reserve`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+        headers: { 'idempotency-key': serialKey },
+        payload: { serials: [2] },
+      });
+      expect(diffSerial.statusCode).toBe(409);
+      expect(ErrorBody.parse(diffSerial.json()).code).toBe(ErrorCode.CONFLICT);
+
+      const diffRecipient = await app.inject({
+        method: 'POST',
+        url: `/api/offers/${offer.id}/reserve`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+        headers: { 'idempotency-key': serialKey },
+        payload: { serials: [1], recipientUsername: 'player2' },
+      });
+      expect(diffRecipient.statusCode).toBe(409);
+      expect(ErrorBody.parse(diffRecipient.json()).code).toBe(ErrorCode.CONFLICT);
+
+      // Numbered "any available" SOLD_OUT when requesting 3 with only 2 available (fresh player2 so limit=3 isn't hit first)
+      const numberedSoldOut = await app.inject({
+        method: 'POST',
+        url: `/api/offers/${offer.id}/reserve`,
+        cookies: { [SESSION_COOKIE_NAME]: p2Cookie },
+        headers: { 'idempotency-key': randomUUID() },
+        payload: { quantity: 3 },
+      });
+      expect(numberedSoldOut.statusCode).toBe(409);
+      expect(ErrorBody.parse(numberedSoldOut.json()).code).toBe(ErrorCode.SOLD_OUT);
+
+      // Reserve order 2 for exact expiry boundary + checkout CONFLICT after payment_failed / confirmed
+      const ord2 = ReserveOrderResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/offers/${offer.id}/reserve`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+            headers: { 'idempotency-key': randomUUID() },
+            payload: { serials: [2] },
+          })
+        ).json(),
+      );
+
+      // Exact endsAt boundary (now === endsAt) -> 409 NOT_LIVE
+      fixedNowMs += 60_000;
+      const rEnd = await app.inject({
+        method: 'POST',
+        url: `/api/offers/${offer.id}/reserve`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+        headers: { 'idempotency-key': randomUUID() },
+        payload: { serials: [3] },
+      });
+      expect(rEnd.statusCode).toBe(409);
+      expect(ErrorBody.parse(rEnd.json()).code).toBe(ErrorCode.NOT_LIVE);
+
+      // Confirm ord1 and verify checkout on confirmed order -> 409 CONFLICT
+      const co1 = CheckoutResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/orders/${ord1.orderId}/checkout`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+          })
+        ).json(),
+      );
+      const confirmBody = JSON.stringify({
+        eventId: `evt_conf_${randomUUID()}`,
+        type: 'payment.succeeded',
+        paymentId: co1.paymentId,
+        amountCents: co1.amountCents,
+      });
+      const whConfirm = await app.inject({
+        method: 'POST',
+        url: '/api/webhooks/payments',
+        headers: {
+          'content-type': 'application/json',
+          'x-signature': signWebhookHeader(
+            WEBHOOK_SECRET,
+            confirmBody,
+            Math.floor(Date.now() / 1000),
+          ),
+        },
+        payload: confirmBody,
+      });
+      expect(whConfirm.statusCode).toBe(200);
+
+      const coConfirmed = await app.inject({
+        method: 'POST',
+        url: `/api/orders/${ord1.orderId}/checkout`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+      });
+      expect(coConfirmed.statusCode).toBe(409);
+      expect(ErrorBody.parse(coConfirmed.json()).code).toBe(ErrorCode.CONFLICT);
+
+      // Checkout 1ms before ord2 expires_at -> 201; at exact expires_at -> 409 EXPIRED
+      const ord2ExpMs = Date.parse(ord2.expiresAt);
+      fixedNowMs = ord2ExpMs - 1;
+      const coBeforeExp = await app.inject({
+        method: 'POST',
+        url: `/api/orders/${ord2.orderId}/checkout`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+      });
+      expect(coBeforeExp.statusCode).toBe(201);
+      const pay2 = CheckoutResponse.parse(coBeforeExp.json());
+
+      fixedNowMs = ord2ExpMs;
+      const coAtExp = await app.inject({
+        method: 'POST',
+        url: `/api/orders/${ord2.orderId}/checkout`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+      });
+      expect(coAtExp.statusCode).toBe(409);
+      expect(ErrorBody.parse(coAtExp.json()).code).toBe(ErrorCode.EXPIRED);
+
+      // Fail ord2's payment via webhook, then rewind clock -> checkout on payment_failed order -> 409 CONFLICT
+      const failBody = JSON.stringify({
+        eventId: `evt_fail_${randomUUID()}`,
+        type: 'payment.failed',
+        paymentId: pay2.paymentId,
+        amountCents: pay2.amountCents,
+      });
+      await app.inject({
+        method: 'POST',
+        url: '/api/webhooks/payments',
+        headers: {
+          'content-type': 'application/json',
+          'x-signature': signWebhookHeader(WEBHOOK_SECRET, failBody, Math.floor(Date.now() / 1000)),
+        },
+        payload: failBody,
+      });
+      fixedNowMs = ord2ExpMs - 10_000;
+      const coFailed = await app.inject({
+        method: 'POST',
+        url: `/api/orders/${ord2.orderId}/checkout`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+      });
+      expect(coFailed.statusCode).toBe(409);
+      expect(ErrorBody.parse(coFailed.json()).code).toBe(ErrorCode.CONFLICT);
     } finally {
       await app.close();
     }

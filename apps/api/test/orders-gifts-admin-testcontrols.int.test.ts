@@ -24,7 +24,7 @@ import {
   WebhookEventType,
 } from '@dropvault/shared';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { SESSION_COOKIE_NAME } from '../src/auth/sessions.js';
 import { ControllableClock } from '../src/clock.js';
 import type { AppConfig } from '../src/config.js';
@@ -52,7 +52,7 @@ function makeConfig(dbUrl: string, overrides: Partial<AppConfig> = {}): AppConfi
     PORT: 3000,
     DATABASE_URL: dbUrl,
     DB_POOL_MAX: 20,
-    LOG_LEVEL: 'info',
+    LOG_LEVEL: 'silent',
     PUBLIC_APP_URL: 'http://localhost:5173',
     PAYMENTS_PUBLIC_URL: 'http://localhost:4000',
     PAYMENTS_INTERNAL_URL: 'http://localhost:4000',
@@ -81,6 +81,7 @@ describe.skipIf(!databaseUrl)(
     let adminPool: pg.Pool;
     let pool: pg.Pool;
     let dbUrl: string;
+    const createdOfferIds: string[] = [];
 
     beforeAll(async () => {
       adminPool = new pg.Pool({ connectionString: databaseUrl });
@@ -92,6 +93,27 @@ describe.skipIf(!databaseUrl)(
       pool = createPool({ DATABASE_URL: dbUrl, DB_POOL_MAX: 20 });
       await runMigrations(pool, migrationsDir);
       await seedDatabase(pool, new ControllableClock());
+    });
+
+    afterEach(async () => {
+      if (createdOfferIds.length === 0) return;
+      const ids = createdOfferIds.splice(0);
+      await pool.query(
+        `DELETE FROM webhook_events WHERE payment_id IN (SELECT p.id FROM payments p JOIN orders o ON o.id = p.order_id WHERE o.offer_id = ANY($1::uuid[]))`,
+        [ids],
+      );
+      await pool.query(
+        `DELETE FROM payments WHERE order_id IN (SELECT id FROM orders WHERE offer_id = ANY($1::uuid[]))`,
+        [ids],
+      );
+      await pool.query(
+        `DELETE FROM gift_claims WHERE order_id IN (SELECT id FROM orders WHERE offer_id = ANY($1::uuid[]))`,
+        [ids],
+      );
+      await pool.query('DELETE FROM units WHERE offer_id = ANY($1::uuid[])', [ids]);
+      await pool.query('DELETE FROM player_offer_usage WHERE offer_id = ANY($1::uuid[])', [ids]);
+      await pool.query('DELETE FROM orders WHERE offer_id = ANY($1::uuid[])', [ids]);
+      await pool.query('DELETE FROM offers WHERE id = ANY($1::uuid[])', [ids]);
     });
 
     afterAll(async () => {
@@ -110,6 +132,37 @@ describe.skipIf(!databaseUrl)(
       });
       expect(res.statusCode).toBe(200);
       return extractSessionCookie(res.headers['set-cookie']);
+    }
+
+    async function createLiveNumberedOffer(
+      app: ReturnType<typeof buildServer>,
+      adminCookie: string,
+      clock: ControllableClock,
+      overrides: { title?: string; totalStock?: number; perPlayerLimit?: number } = {},
+    ) {
+      const gameId = (await pool.query<{ id: string }>('SELECT id FROM games LIMIT 1')).rows[0]!.id;
+      const nowMs = clock.now().getTime();
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/admin/offers',
+        cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+        payload: {
+          gameId,
+          title: overrides.title ?? `Test Offer ${randomUUID().slice(0, 8)}`,
+          description: 'Integration drop',
+          category: 'bundle',
+          priceCents: 3999,
+          stockType: 'numbered',
+          totalStock: overrides.totalStock ?? 10,
+          perPlayerLimit: overrides.perPlayerLimit ?? 2,
+          opensAt: new Date(nowMs - 60_000).toISOString(),
+          endsAt: new Date(nowMs + 200 * 3_600_000).toISOString(),
+        },
+      });
+      expect(res.statusCode).toBe(201);
+      const created = OfferSummaryDto.parse(res.json());
+      createdOfferIds.push(created.id);
+      return created;
     }
 
     function sendSignedWebhook(
@@ -134,7 +187,7 @@ describe.skipIf(!databaseUrl)(
       });
     }
 
-    it('enforces gift visibility, recipient limit, gift.link_issued log, wrong-user claim safety, expired link, late-refunded gift, and admin orders/reconcile', async () => {
+    it('enforces gift visibility, recipient limit, gift.link_issued log, wrong-user claim safety, expired link, and late-refunded gift', async () => {
       const clock = new ControllableClock();
       const logChunks: string[] = [];
       const loggerStream = new Writable({
@@ -145,7 +198,7 @@ describe.skipIf(!databaseUrl)(
       });
 
       const app = buildServer({
-        config: makeConfig(dbUrl),
+        config: makeConfig(dbUrl, { LOG_LEVEL: 'info' }),
         pool,
         clock,
         version: '0.1.0',
@@ -158,30 +211,11 @@ describe.skipIf(!databaseUrl)(
         const p2Cookie = await login(app, 'player2', 'player1234');
         const p3Cookie = await login(app, 'player3', 'player1234');
 
-        const gameId = (await pool.query<{ id: string }>('SELECT id FROM games LIMIT 1')).rows[0]!
-          .id;
-        const nowMs = clock.now().getTime();
-        const offer = OfferSummaryDto.parse(
-          (
-            await app.inject({
-              method: 'POST',
-              url: '/api/admin/offers',
-              cookies: { [SESSION_COOKIE_NAME]: adminCookie },
-              payload: {
-                gameId,
-                title: 'Gift Integration Drop',
-                description: 'Gift flow verification',
-                category: 'bundle',
-                priceCents: 3999,
-                stockType: 'numbered',
-                totalStock: 10,
-                perPlayerLimit: 2,
-                opensAt: new Date(nowMs - 60_000).toISOString(),
-                endsAt: new Date(nowMs + 100 * 3_600_000).toISOString(),
-              },
-            })
-          ).json(),
-        );
+        const offer = await createLiveNumberedOffer(app, adminCookie, clock, {
+          title: 'Gift Integration Drop',
+          totalStock: 10,
+          perPlayerLimit: 2,
+        });
 
         // 1. player1 reserves a gift for player2 (counts toward player2's limit, NOT player1's)
         const gift1 = ReserveOrderResponse.parse(
@@ -198,7 +232,6 @@ describe.skipIf(!databaseUrl)(
         expect(gift1.isGift).toBe(true);
         expect(gift1.buyerId).not.toBe(gift1.recipientId);
 
-        // Verify limit charged to player2 (held=1, remaining=1), NOT player1 (held=0, remaining=2)
         const p1Detail = OfferDetailResponse.parse(
           (
             await app.inject({
@@ -356,6 +389,25 @@ describe.skipIf(!databaseUrl)(
           ).statusCode,
         ).toBe(404);
 
+        // Gift claim validation & unknown token checks
+        const emptyClaim = await app.inject({
+          method: 'POST',
+          url: '/api/gifts/claim',
+          cookies: { [SESSION_COOKIE_NAME]: p2Cookie },
+          payload: { token: '   ' },
+        });
+        expect(emptyClaim.statusCode).toBe(400);
+        expect(ErrorBody.parse(emptyClaim.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+
+        const unknownClaim = await app.inject({
+          method: 'POST',
+          url: '/api/gifts/claim',
+          cookies: { [SESSION_COOKIE_NAME]: p2Cookie },
+          payload: { token: 'nonexistent-gift-token-value' },
+        });
+        expect(unknownClaim.statusCode).toBe(404);
+        expect(ErrorBody.parse(unknownClaim.json()).code).toBe(ErrorCode.GIFT_LINK_INVALID);
+
         // Wrong-user claim does NOT consume token (F2)
         const wrongClaim = await app.inject({
           method: 'POST',
@@ -433,7 +485,6 @@ describe.skipIf(!databaseUrl)(
           ).json(),
         );
 
-        // Advance clock past 420s via /__test/clock/advance -> expires giftLate
         const advExpire = TestClockAdvanceResponse.parse(
           (
             await app.inject({
@@ -446,7 +497,6 @@ describe.skipIf(!databaseUrl)(
         );
         expect(advExpire.expiredCount).toBe(1);
 
-        // Late webhook arrives for giftLate
         const whLate = await sendSignedWebhook(app, {
           eventId: `evt_late_${randomUUID()}`,
           type: WebhookEventType.PAYMENT_SUCCEEDED,
@@ -455,7 +505,6 @@ describe.skipIf(!databaseUrl)(
         });
         expect(WebhookAckResponse.parse(whLate.json()).result).toBe('late_refund');
 
-        // Buyer sees refundedLate: true; recipient still sees 404 and usage remains 1 (from gift1 only)
         const buyerLateView = OrderDetailResponse.parse(
           (
             await app.inject({
@@ -485,8 +534,7 @@ describe.skipIf(!databaseUrl)(
         );
         expect(p2DetailAfterLate.myUsage).toEqual({ held: 0, purchased: 1, remainingLimit: 1 });
 
-        // 3. Expired unclaimed gift link (#7) - note session TTL is 24h while gift claim TTL is 72h,
-        // so we test clock advance + re-login or check directly after re-logging in.
+        // 3. Expired unclaimed gift link (#7)
         const gift2 = ReserveOrderResponse.parse(
           (
             await app.inject({
@@ -524,7 +572,7 @@ describe.skipIf(!databaseUrl)(
         )!;
         const token2 = String(gift2Log.claimUrl).split('/gift/')[1]!;
 
-        // Advance clock past GIFT_CLAIM_TTL_HOURS (72h)
+        // Advance clock past GIFT_CLAIM_TTL_HOURS (72h) and re-login
         await app.inject({
           method: 'POST',
           url: '/__test/clock/advance',
@@ -532,10 +580,8 @@ describe.skipIf(!databaseUrl)(
           payload: { ms: 72 * 3_600_000 },
         });
 
-        // Re-login after 72h session expiry
         const p1CookieFresh = await login(app, 'player1', 'player1234');
         const p2CookieFresh = await login(app, 'player2', 'player1234');
-        const adminCookieFresh = await login(app, 'admin', 'admin1234');
 
         const expiredClaim = await app.inject({
           method: 'POST',
@@ -557,7 +603,6 @@ describe.skipIf(!databaseUrl)(
         ).order;
         expect(p1Gift2Order.giftClaimStatus).toBe(GiftClaimStatus.LINK_EXPIRED);
 
-        // Ownership and recipient usage unchanged (purchased=2, receipt still accessible to player2)
         const p2Gift2Order = OrderDetailResponse.parse(
           (
             await app.inject({
@@ -579,76 +624,45 @@ describe.skipIf(!databaseUrl)(
             ).json(),
           ).orderId,
         ).toBe(gift2.orderId);
+      } finally {
+        await app.close();
+      }
+    });
 
-        // 4. Admin stock reconcile & admin orders with filters & webhook history
-        const stockRes = OfferStockResponse.parse(
-          (
-            await app.inject({
-              method: 'GET',
-              url: `/api/admin/offers/${offer.id}/stock`,
-              cookies: { [SESSION_COOKIE_NAME]: adminCookieFresh },
-            })
-          ).json(),
-        );
-        expect(stockRes.reconcile).toEqual({ ok: true, diffs: [] });
+    it('shapes self-purchases properly and enforces 400/404 boundaries on orders and receipts', async () => {
+      const clock = new ControllableClock();
+      const app = buildServer({ config: makeConfig(dbUrl), pool, clock, version: '0.1.0' });
 
-        // Non-admin gets 403 on GET /api/admin/orders
-        const playerAdminOrders = await app.inject({
-          method: 'GET',
-          url: '/api/admin/orders',
-          cookies: { [SESSION_COOKIE_NAME]: p1CookieFresh },
+      try {
+        const adminCookie = await login(app, 'admin', 'admin1234');
+        const p1Cookie = await login(app, 'player1', 'player1234');
+        const p3Cookie = await login(app, 'player3', 'player1234');
+
+        const offer = await createLiveNumberedOffer(app, adminCookie, clock, {
+          title: 'Self Purchase Drop',
+          totalStock: 5,
+          perPlayerLimit: 2,
         });
-        expect(playerAdminOrders.statusCode).toBe(403);
 
-        const adminOrdersRes = AdminOrdersResponse.parse(
-          (
-            await app.inject({
-              method: 'GET',
-              url: `/api/admin/orders?offerId=${offer.id}`,
-              cookies: { [SESSION_COOKIE_NAME]: adminCookieFresh },
-            })
-          ).json(),
-        );
-        expect(adminOrdersRes.total).toBe(3);
-        const lateAdminOrder = adminOrdersRes.items.find((o) => o.id === giftLate.orderId)!;
-        expect(lateAdminOrder.refundedLate).toBe(true);
-        expect(lateAdminOrder.payment?.status).toBe('refund_pending');
-        expect(lateAdminOrder.webhookEvents).toHaveLength(1);
-        expect(lateAdminOrder.webhookEvents[0]?.result).toBe('late_refund');
-
-        // Filter by status & paymentStatus
-        const filteredOrders = AdminOrdersResponse.parse(
-          (
-            await app.inject({
-              method: 'GET',
-              url: `/api/admin/orders?offerId=${offer.id}&status=expired&paymentStatus=refund_pending`,
-              cookies: { [SESSION_COOKIE_NAME]: adminCookieFresh },
-            })
-          ).json(),
-        );
-        expect(filteredOrders.total).toBe(1);
-        expect(filteredOrders.items[0]?.id).toBe(giftLate.orderId);
-
-        // Self-purchase viewerRole: 'self', receipt access, and unrelated-player 404 on GET /api/orders/:id
-        const p3CookieFresh = await login(app, 'player3', 'player1234');
         const selfOrder = ReserveOrderResponse.parse(
           (
             await app.inject({
               method: 'POST',
               url: `/api/offers/${offer.id}/reserve`,
-              cookies: { [SESSION_COOKIE_NAME]: p3CookieFresh },
+              cookies: { [SESSION_COOKIE_NAME]: p3Cookie },
               headers: { 'idempotency-key': randomUUID() },
-              payload: { serials: [4] },
+              payload: { serials: [1] },
             })
           ).json(),
         );
         expect(selfOrder.isGift).toBe(false);
+
         const p3SelfBefore = OrderDetailResponse.parse(
           (
             await app.inject({
               method: 'GET',
               url: `/api/orders/${selfOrder.orderId}`,
-              cookies: { [SESSION_COOKIE_NAME]: p3CookieFresh },
+              cookies: { [SESSION_COOKIE_NAME]: p3Cookie },
             })
           ).json(),
         ).order;
@@ -657,19 +671,50 @@ describe.skipIf(!databaseUrl)(
         expect(p3SelfBefore.receiptId).toBeNull();
         expect(p3SelfBefore.giftClaimStatus).toBeNull();
 
-        const p1OnP3Order = await app.inject({
-          method: 'GET',
-          url: `/api/orders/${selfOrder.orderId}`,
-          cookies: { [SESSION_COOKIE_NAME]: p1CookieFresh },
-        });
-        expect(p1OnP3Order.statusCode).toBe(404);
+        // Another player gets 404; invalid UUID gets 400; missing order gets 404; missing receipt gets 404
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/orders/${selfOrder.orderId}`,
+              cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+            })
+          ).statusCode,
+        ).toBe(404);
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: '/api/orders/not-a-uuid',
+              cookies: { [SESSION_COOKIE_NAME]: p3Cookie },
+            })
+          ).statusCode,
+        ).toBe(400);
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/orders/${randomUUID()}`,
+              cookies: { [SESSION_COOKIE_NAME]: p3Cookie },
+            })
+          ).statusCode,
+        ).toBe(404);
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: '/api/receipts/rcpt_does_not_exist',
+              cookies: { [SESSION_COOKIE_NAME]: p3Cookie },
+            })
+          ).statusCode,
+        ).toBe(404);
 
         const selfPay = CheckoutResponse.parse(
           (
             await app.inject({
               method: 'POST',
               url: `/api/orders/${selfOrder.orderId}/checkout`,
-              cookies: { [SESSION_COOKIE_NAME]: p3CookieFresh },
+              cookies: { [SESSION_COOKIE_NAME]: p3Cookie },
             })
           ).json(),
         );
@@ -685,7 +730,7 @@ describe.skipIf(!databaseUrl)(
             await app.inject({
               method: 'GET',
               url: `/api/orders/${selfOrder.orderId}`,
-              cookies: { [SESSION_COOKIE_NAME]: p3CookieFresh },
+              cookies: { [SESSION_COOKIE_NAME]: p3Cookie },
             })
           ).json(),
         ).order;
@@ -693,7 +738,230 @@ describe.skipIf(!databaseUrl)(
         expect(p3SelfAfter.receiptId).toMatch(/^rcpt_/);
         expect(p3SelfAfter.giftClaimStatus).toBeNull();
 
-        // 5. Test controls: auth, clock get/advance/reset WARN logs, players, invariants
+        const p3List = MyOrdersResponse.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: '/api/orders',
+              cookies: { [SESSION_COOKIE_NAME]: p3Cookie },
+            })
+          ).json(),
+        );
+        expect(p3List.items.some((o) => o.id === selfOrder.orderId)).toBe(true);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('supports admin orders filters/pagination, stock reconcile, and detects corrupted invariants via computeOfferInvariants', async () => {
+      const clock = new ControllableClock();
+      const app = buildServer({ config: makeConfig(dbUrl), pool, clock, version: '0.1.0' });
+
+      try {
+        const adminCookie = await login(app, 'admin', 'admin1234');
+        const p1Cookie = await login(app, 'player1', 'player1234');
+        const p2Cookie = await login(app, 'player2', 'player1234');
+        const p3Cookie = await login(app, 'player3', 'player1234');
+
+        const offer = await createLiveNumberedOffer(app, adminCookie, clock, {
+          title: 'Admin Orders Drop',
+          totalStock: 6,
+          perPlayerLimit: 2,
+        });
+
+        // Create 3 orders on the offer (1 confirmed, 1 expired+late_refund, 1 reserved)
+        const o1 = ReserveOrderResponse.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/offers/${offer.id}/reserve`,
+              cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+              headers: { 'idempotency-key': randomUUID() },
+              payload: { serials: [1] },
+            })
+          ).json(),
+        );
+        const pay1 = CheckoutResponse.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/orders/${o1.orderId}/checkout`,
+              cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+            })
+          ).json(),
+        );
+        await sendSignedWebhook(app, {
+          eventId: `evt_adm1_${randomUUID()}`,
+          type: WebhookEventType.PAYMENT_SUCCEEDED,
+          paymentId: pay1.paymentId,
+          amountCents: pay1.amountCents,
+        });
+
+        const o2 = ReserveOrderResponse.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/offers/${offer.id}/reserve`,
+              cookies: { [SESSION_COOKIE_NAME]: p2Cookie },
+              headers: { 'idempotency-key': randomUUID() },
+              payload: { serials: [2] },
+            })
+          ).json(),
+        );
+        const pay2 = CheckoutResponse.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/orders/${o2.orderId}/checkout`,
+              cookies: { [SESSION_COOKIE_NAME]: p2Cookie },
+            })
+          ).json(),
+        );
+        clock.advance(420_000);
+        await sendSignedWebhook(app, {
+          eventId: `evt_adm2_${randomUUID()}`,
+          type: WebhookEventType.PAYMENT_SUCCEEDED,
+          paymentId: pay2.paymentId,
+          amountCents: pay2.amountCents,
+        });
+
+        const o3 = ReserveOrderResponse.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/offers/${offer.id}/reserve`,
+              cookies: { [SESSION_COOKIE_NAME]: p3Cookie },
+              headers: { 'idempotency-key': randomUUID() },
+              payload: { serials: [3] },
+            })
+          ).json(),
+        );
+
+        // Non-admin gets 403; invalid filter gets 400
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: '/api/admin/orders',
+              cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+            })
+          ).statusCode,
+        ).toBe(403);
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: '/api/admin/orders?offerId=not-a-uuid',
+              cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+            })
+          ).statusCode,
+        ).toBe(400);
+
+        // Pagination check (pageSize=2 -> page 1 has 2, page 2 has 1)
+        const page1 = AdminOrdersResponse.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/admin/orders?offerId=${offer.id}&page=1&pageSize=2`,
+              cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+            })
+          ).json(),
+        );
+        const page2 = AdminOrdersResponse.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/admin/orders?offerId=${offer.id}&page=2&pageSize=2`,
+              cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+            })
+          ).json(),
+        );
+        expect(page1.total).toBe(3);
+        expect(page1.items).toHaveLength(2);
+        expect(page2.items).toHaveLength(1);
+        const seenIds = new Set([...page1.items, ...page2.items].map((i) => i.id));
+        expect(seenIds).toEqual(new Set([o1.orderId, o2.orderId, o3.orderId]));
+
+        // Filter by status & paymentStatus
+        const filtered = AdminOrdersResponse.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/admin/orders?offerId=${offer.id}&status=expired&paymentStatus=refund_pending`,
+              cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+            })
+          ).json(),
+        );
+        expect(filtered.total).toBe(1);
+        expect(filtered.items[0]?.id).toBe(o2.orderId);
+        expect(filtered.items[0]?.refundedLate).toBe(true);
+        expect(filtered.items[0]?.webhookEvents[0]?.result).toBe('late_refund');
+
+        // Clean stock reconcile -> ok: true
+        const cleanStock = OfferStockResponse.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/admin/offers/${offer.id}/stock`,
+              cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+            })
+          ).json(),
+        );
+        expect(cleanStock.reconcile).toEqual({ ok: true, diffs: [] });
+
+        // Fault-detection check: corrupt offer counters and confirm computeOfferInvariants detects every mismatch
+        await pool.query(
+          `UPDATE offers SET available_count = available_count + 1, reserved_count = reserved_count - 1 WHERE id = $1`,
+          [offer.id],
+        );
+        const corruptedInv = OfferInvariantsResponse.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/__test/invariants/${offer.id}`,
+              headers: { 'x-test-token': TEST_TOKEN },
+            })
+          ).json(),
+        );
+        expect(corruptedInv.ok).toBe(false);
+        expect(corruptedInv.diffs.some((d) => d.includes('reserved vs orders'))).toBe(true);
+        expect(corruptedInv.diffs.some((d) => d.includes('units_available'))).toBe(true);
+
+        const corruptedAdminStock = OfferStockResponse.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/api/admin/offers/${offer.id}/stock`,
+              cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+            })
+          ).json(),
+        );
+        expect(corruptedAdminStock.reconcile.ok).toBe(false);
+        expect(corruptedAdminStock.reconcile.diffs.length).toBeGreaterThan(0);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('enforces /__test/* auth, validation, WARN logging, player provisioning, and unmounted 404 when TEST_CONTROLS=false', async () => {
+      const clock = new ControllableClock();
+      const logChunks: string[] = [];
+      const loggerStream = new Writable({
+        write(chunk, _enc, cb) {
+          logChunks.push(String(chunk));
+          cb();
+        },
+      });
+
+      const app = buildServer({
+        config: makeConfig(dbUrl, { LOG_LEVEL: 'info' }),
+        pool,
+        clock,
+        version: '0.1.0',
+        loggerStream,
+      });
+
+      try {
         expect((await app.inject({ method: 'GET', url: '/__test/clock' })).statusCode).toBe(401);
         expect(
           (
@@ -705,7 +973,41 @@ describe.skipIf(!databaseUrl)(
           ).statusCode,
         ).toBe(401);
 
-        const clockBeforeReset = TestClockResponse.parse(
+        expect(
+          (
+            await app.inject({
+              method: 'POST',
+              url: '/__test/clock/advance',
+              headers: { 'x-test-token': TEST_TOKEN },
+              payload: { ms: 0 },
+            })
+          ).statusCode,
+        ).toBe(400);
+
+        expect(
+          (
+            await app.inject({
+              method: 'POST',
+              url: '/__test/players',
+              headers: { 'x-test-token': TEST_TOKEN },
+              payload: { count: 0 },
+            })
+          ).statusCode,
+        ).toBe(400);
+
+        const adv = TestClockAdvanceResponse.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: '/__test/clock/advance',
+              headers: { 'x-test-token': TEST_TOKEN },
+              payload: { ms: 5_000 },
+            })
+          ).json(),
+        );
+        expect(adv.offsetMs).toBe(5_000);
+
+        const got = TestClockResponse.parse(
           (
             await app.inject({
               method: 'GET',
@@ -714,9 +1016,9 @@ describe.skipIf(!databaseUrl)(
             })
           ).json(),
         );
-        expect(clockBeforeReset.offsetMs).toBeGreaterThan(0);
+        expect(got.offsetMs).toBe(5_000);
 
-        const resetRes = TestClockResponse.parse(
+        const reset = TestClockResponse.parse(
           (
             await app.inject({
               method: 'POST',
@@ -725,19 +1027,15 @@ describe.skipIf(!databaseUrl)(
             })
           ).json(),
         );
-        expect(resetRes.offsetMs).toBe(0);
+        expect(reset.offsetMs).toBe(0);
 
-        const allWarnLogs = logChunks
+        const allLogs = logChunks
           .join('')
           .trim()
           .split('\n')
           .map((l) => JSON.parse(l) as Record<string, unknown>);
-        expect(allWarnLogs.some((l) => l.event === 'test.clock_advanced' && l.level === 40)).toBe(
-          true,
-        );
-        expect(allWarnLogs.some((l) => l.event === 'test.clock_reset' && l.level === 40)).toBe(
-          true,
-        );
+        expect(allLogs.some((l) => l.event === 'test.clock_advanced' && l.level === 40)).toBe(true);
+        expect(allLogs.some((l) => l.event === 'test.clock_reset' && l.level === 40)).toBe(true);
 
         const createdPlayers = TestCreatePlayersResponse.parse(
           (
@@ -751,58 +1049,52 @@ describe.skipIf(!databaseUrl)(
         );
         expect(createdPlayers.players).toHaveLength(2);
         const newCookie = createdPlayers.players[0]!.cookie.split('=')[1]!;
-        const meRes = await app.inject({
-          method: 'GET',
-          url: '/api/auth/me',
-          cookies: { [SESSION_COOKIE_NAME]: newCookie },
-        });
-        expect(meRes.statusCode).toBe(200);
-
-        const invOk = OfferInvariantsResponse.parse(
+        expect(
           (
             await app.inject({
               method: 'GET',
-              url: `/__test/invariants/${offer.id}`,
+              url: '/api/auth/me',
+              cookies: { [SESSION_COOKIE_NAME]: newCookie },
+            })
+          ).statusCode,
+        ).toBe(200);
+
+        expect(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/__test/invariants/${randomUUID()}`,
               headers: { 'x-test-token': TEST_TOKEN },
             })
-          ).json(),
-        );
-        expect(invOk.ok).toBe(true);
-        expect(invOk.diffs).toEqual([]);
-
-        const invMissing = await app.inject({
-          method: 'GET',
-          url: `/__test/invariants/${randomUUID()}`,
-          headers: { 'x-test-token': TEST_TOKEN },
-        });
-        expect(invMissing.statusCode).toBe(404);
+          ).statusCode,
+        ).toBe(404);
       } finally {
         await app.close();
       }
-    });
 
-    it('does not mount /__test/* routes when TEST_CONTROLS=false', async () => {
-      const clock = new ControllableClock();
-      const app = buildServer({
+      // Disabled TEST_CONTROLS -> unmounted (404)
+      const disabledApp = buildServer({
         config: makeConfig(dbUrl, {
           LOG_LEVEL: 'silent',
           TEST_CONTROLS: false,
           TEST_CONTROL_TOKEN: undefined,
         }),
         pool,
-        clock,
+        clock: new ControllableClock(),
         version: '0.1.0',
       });
-
       try {
-        const res = await app.inject({
-          method: 'GET',
-          url: '/__test/clock',
-          headers: { 'x-test-token': TEST_TOKEN },
-        });
-        expect(res.statusCode).toBe(404);
+        expect(
+          (
+            await disabledApp.inject({
+              method: 'GET',
+              url: '/__test/clock',
+              headers: { 'x-test-token': TEST_TOKEN },
+            })
+          ).statusCode,
+        ).toBe(404);
       } finally {
-        await app.close();
+        await disabledApp.close();
       }
     });
   },

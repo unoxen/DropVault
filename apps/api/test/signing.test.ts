@@ -89,6 +89,16 @@ describe('HMAC signing and verification', () => {
       }),
     ).toEqual({ ok: true, timestampSec: wallSec });
 
+    // Optional whitespace around comma and uppercase hex in v1 are accepted
+    expect(
+      verifyWebhookSignature({
+        header: `t=${wallSec}, v1=${manualSig.toUpperCase()}`,
+        rawBody,
+        secret: SECRET,
+        nowWallMs: wallMs,
+      }),
+    ).toEqual({ ok: true, timestampSec: wallSec });
+
     // Boundary skew: exactly +300s and -300s pass; +301s and -301s fail
     expect(
       verifyWebhookSignature({

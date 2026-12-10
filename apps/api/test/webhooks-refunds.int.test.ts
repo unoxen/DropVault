@@ -15,14 +15,16 @@ import {
 import pg from 'pg';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { SESSION_COOKIE_NAME } from '../src/auth/sessions.js';
-import { ControllableClock } from '../src/clock.js';
+import { ControllableClock, type Clock } from '../src/clock.js';
 import type { AppConfig } from '../src/config.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createPool } from '../src/db/pool.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { buildServer, getServerWorkers } from '../src/http/server.js';
 import type { RefundProviderClient } from '../src/jobs/refunds.js';
+import { ReservationSweeper } from '../src/jobs/sweeper.js';
 import { signWebhookHeader } from '../src/payments/signing.js';
+import { computeOfferInvariants } from '../src/services/invariants.js';
 
 const databaseUrl = process.env.DATABASE_URL;
 const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
@@ -659,6 +661,268 @@ describe.skipIf(!databaseUrl)('Webhooks & auto-refund integration', () => {
       const inv = OfferInvariantsResponse.parse(invRes.json());
       expect(inv.ok).toBe(true);
       expect(inv.counters).toEqual({ total: 2, available: 2, reserved: 0, sold: 0 });
+      expect(inv.recomputed.usageHeld).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('enforces exact expires_at boundary in webhooks, handles payment.failed on already-expired orders, and triggers RefundWorker automatically', async () => {
+    let fixedNowMs = new Date('2027-04-01T12:00:00.000Z').getTime();
+    const fixedClock: Clock = {
+      now: () => new Date(fixedNowMs),
+      offsetMs: () => 0,
+    };
+    let resolveRefundNotice!: () => void;
+    const refundCalled = new Promise<void>((res) => {
+      resolveRefundNotice = res;
+    });
+    const mockRefundProvider: RefundProviderClient = {
+      refundPayment: vi.fn(async ({ paymentId }) => {
+        resolveRefundNotice();
+        return { refundRef: `ref_auto_${paymentId.slice(0, 8)}` };
+      }),
+    };
+
+    const app = buildServer({
+      config: makeConfig(dbUrl),
+      pool,
+      clock: fixedClock,
+      version: '0.1.0',
+      refundProvider: mockRefundProvider,
+    });
+
+    try {
+      const adminCookie = await login(app, 'admin', 'admin1234');
+      const p1Cookie = await login(app, 'player1', 'player1234');
+      const offer = await createLiveNumberedOffer(app, adminCookie, new ControllableClock(), 4);
+      // Adjust offer opens_at/ends_at around fixedClock
+      await pool.query('UPDATE offers SET opens_at = $2, ends_at = $3 WHERE id = $1', [
+        offer.id,
+        new Date(fixedNowMs - 60_000),
+        new Date(fixedNowMs + 3_600_000),
+      ]);
+
+      const ordConfirm = ReserveOrderResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/offers/${offer.id}/reserve`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+            headers: { 'idempotency-key': randomUUID() },
+            payload: { serials: [1] },
+          })
+        ).json(),
+      );
+      const payConfirm = CheckoutResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/orders/${ordConfirm.orderId}/checkout`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+          })
+        ).json(),
+      );
+
+      const ordLate = ReserveOrderResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/offers/${offer.id}/reserve`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+            headers: { 'idempotency-key': randomUUID() },
+            payload: { serials: [2] },
+          })
+        ).json(),
+      );
+      const payLate = CheckoutResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/orders/${ordLate.orderId}/checkout`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+          })
+        ).json(),
+      );
+
+      const ordFailAfterExp = ReserveOrderResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/offers/${offer.id}/reserve`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+            headers: { 'idempotency-key': randomUUID() },
+            payload: { serials: [3] },
+          })
+        ).json(),
+      );
+      const payFailAfterExp = CheckoutResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/orders/${ordFailAfterExp.orderId}/checkout`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+          })
+        ).json(),
+      );
+
+      // 1ms before expires_at -> payment.succeeded confirms order
+      fixedNowMs = Date.parse(ordConfirm.expiresAt) - 1;
+      const whBeforeExp = await sendSignedWebhook(app, {
+        eventId: `evt_1ms_${randomUUID()}`,
+        type: WebhookEventType.PAYMENT_SUCCEEDED,
+        paymentId: payConfirm.paymentId,
+        amountCents: payConfirm.amountCents,
+      });
+      expect(WebhookAckResponse.parse(whBeforeExp.json()).result).toBe(WebhookEventResult.APPLIED);
+
+      // At exact expires_at: first expire ordFailAfterExp via sweeper, leaving ordLate reserved at exact expires_at
+      fixedNowMs = Date.parse(ordLate.expiresAt);
+      const sweeper = new ReservationSweeper({
+        pool,
+        clock: fixedClock,
+        logger: { info: vi.fn(), error: vi.fn() },
+      });
+      // Lock ordLate briefly with another client so sweeper.tick() skips it via SKIP LOCKED and expires only ordFailAfterExp
+      const blocker = await pool.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query('SELECT id FROM orders WHERE id = $1 FOR UPDATE', [ordLate.orderId]);
+        const tickRes = await sweeper.tick();
+        expect(tickRes?.expiredCount).toBe(1);
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => {});
+        blocker.release();
+      }
+
+      // payment.failed arriving after order already expired -> applied, payment=failed, order stays expired, no double-release
+      const whFailAfterExp = await sendSignedWebhook(app, {
+        eventId: `evt_fail_exp_${randomUUID()}`,
+        type: WebhookEventType.PAYMENT_FAILED,
+        paymentId: payFailAfterExp.paymentId,
+        amountCents: payFailAfterExp.amountCents,
+      });
+      expect(WebhookAckResponse.parse(whFailAfterExp.json()).result).toBe(
+        WebhookEventResult.APPLIED,
+      );
+      expect(
+        (
+          await pool.query<{ status: string }>('SELECT status FROM orders WHERE id = $1', [
+            ordFailAfterExp.orderId,
+          ])
+        ).rows[0]!.status,
+      ).toBe('expired');
+      expect(
+        (
+          await pool.query<{ status: PayStatus }>('SELECT status FROM payments WHERE id = $1', [
+            payFailAfterExp.paymentId,
+          ])
+        ).rows[0]!.status,
+      ).toBe(PayStatus.FAILED);
+
+      // Start RefundWorker so triggerSoon() runs automatically when late_refund arrives at exact expires_at
+      const workers = getServerWorkers(app)!;
+      workers.refundWorker.start();
+
+      const whAtExp = await sendSignedWebhook(app, {
+        eventId: `evt_at_exp_${randomUUID()}`,
+        type: WebhookEventType.PAYMENT_SUCCEEDED,
+        paymentId: payLate.paymentId,
+        amountCents: payLate.amountCents,
+      });
+      expect(WebhookAckResponse.parse(whAtExp.json()).result).toBe(WebhookEventResult.LATE_REFUND);
+
+      await refundCalled;
+      // Wait briefly for the post-HTTP UPDATE payments SET status='refunded' to commit
+      const deadline = Date.now() + 2000;
+      let lateStatus: PayStatus | undefined;
+      while (Date.now() < deadline) {
+        const row = (
+          await pool.query<{ status: PayStatus }>('SELECT status FROM payments WHERE id = $1', [
+            payLate.paymentId,
+          ])
+        ).rows[0]!;
+        lateStatus = row.status;
+        if (lateStatus === PayStatus.REFUNDED) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(lateStatus).toBe(PayStatus.REFUNDED);
+
+      const inv = (await computeOfferInvariants(pool, offer.id))!;
+      expect(inv.ok).toBe(true);
+      expect(inv.counters).toEqual({ total: 4, available: 3, reserved: 0, sold: 1 });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('verifies ReservationSweeper DB batch draining (> batchSize) and exact expires_at boundary on numbered units', async () => {
+    let fixedNowMs = new Date('2027-05-01T12:00:00.000Z').getTime();
+    const fixedClock: Clock = {
+      now: () => new Date(fixedNowMs),
+      offsetMs: () => 0,
+    };
+    const app = buildServer({
+      config: makeConfig(dbUrl),
+      pool,
+      clock: fixedClock,
+      version: '0.1.0',
+    });
+
+    try {
+      const adminCookie = await login(app, 'admin', 'admin1234');
+      const p1Cookie = await login(app, 'player1', 'player1234');
+      const offer = await createLiveNumberedOffer(app, adminCookie, new ControllableClock(), 5);
+      await pool.query('UPDATE offers SET opens_at = $2, ends_at = $3 WHERE id = $1', [
+        offer.id,
+        new Date(fixedNowMs - 60_000),
+        new Date(fixedNowMs + 3_600_000),
+      ]);
+
+      // Reserve all 5 serials in 5 separate orders
+      let expiresAtMs = 0;
+      for (let serial = 1; serial <= 5; serial++) {
+        const ord = ReserveOrderResponse.parse(
+          (
+            await app.inject({
+              method: 'POST',
+              url: `/api/offers/${offer.id}/reserve`,
+              cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+              headers: { 'idempotency-key': randomUUID() },
+              payload: { serials: [serial] },
+            })
+          ).json(),
+        );
+        expiresAtMs = Date.parse(ord.expiresAt);
+      }
+
+      const sweeper = new ReservationSweeper({
+        pool,
+        clock: fixedClock,
+        logger: { info: vi.fn(), error: vi.fn() },
+        batchSize: 2,
+      });
+
+      // 1ms before expires_at -> 0 expired
+      fixedNowMs = expiresAtMs - 1;
+      expect((await sweeper.sweepNow()).expiredCount).toBe(0);
+
+      // At exact expires_at -> sweepNow with batchSize=2 drains all 5 across 3 batches
+      fixedNowMs = expiresAtMs;
+      const sweepRes = await sweeper.sweepNow();
+      expect(sweepRes).toEqual({ scannedCount: 5, expiredCount: 5 });
+
+      const unitsRows = (
+        await pool.query<{ serial: number; status: string; order_id: string | null }>(
+          'SELECT serial, status, order_id FROM units WHERE offer_id = $1 ORDER BY serial ASC',
+          [offer.id],
+        )
+      ).rows;
+      expect(unitsRows.every((u) => u.status === 'available' && u.order_id === null)).toBe(true);
+
+      const inv = (await computeOfferInvariants(pool, offer.id))!;
+      expect(inv.ok).toBe(true);
+      expect(inv.counters).toEqual({ total: 5, available: 5, reserved: 0, sold: 0 });
       expect(inv.recomputed.usageHeld).toBe(0);
     } finally {
       await app.close();
