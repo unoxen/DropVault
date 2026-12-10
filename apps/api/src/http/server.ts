@@ -11,6 +11,7 @@ import { registerSessionHook } from '../auth/middleware.js';
 import type { Clock } from '../clock.js';
 import type { AppConfig } from '../config.js';
 import { registerAuthRoutes } from '../routes/auth.js';
+import { registerCatalogRoutes } from '../routes/catalog.js';
 import { registerErrorHandlers } from './errors.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -63,6 +64,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   registerSessionHook(app, pool, clock);
   registerAuthRoutes(app, { pool, clock, config });
+  registerCatalogRoutes(app, { pool, clock });
 
   app.get('/api/health', async (req, reply) => {
     const serverTime = clock.now().toISOString();
