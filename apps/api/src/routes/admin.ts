@@ -1,11 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import {
+  AdminOrderDto,
+  AdminOrdersQuery,
+  AdminOrdersResponse,
+  AdminWebhookEventDto,
   CreateOfferRequest,
   ErrorCode,
   OfferStockResponse,
   OfferSummaryDto,
+  OrderStatus,
+  PayStatus,
   StockType,
   UserRole,
+  WebhookEventResult,
 } from '@dropvault/shared';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
@@ -14,6 +21,7 @@ import { requireRole } from '../auth/middleware.js';
 import type { Clock } from '../clock.js';
 import { withTransaction } from '../db/pool.js';
 import { AppError } from '../http/errors.js';
+import { computeOfferInvariants } from '../services/invariants.js';
 import { deriveDropState, mapOfferRowToSummary, type OfferRow } from './catalog.js';
 
 const UuidParamSchema = z.string().uuid();
@@ -128,6 +136,11 @@ export function registerAdminRoutes(
         throw new AppError(404, ErrorCode.NOT_FOUND, 'Offer not found');
       }
 
+      const invariants = await computeOfferInvariants(pool, offerId);
+      if (!invariants) {
+        throw new AppError(404, ErrorCode.NOT_FOUND, 'Offer not found');
+      }
+
       const payload: OfferStockResponse = {
         offerId: row.id,
         stockType: row.stock_type,
@@ -143,9 +156,185 @@ export function registerAdminRoutes(
           },
           now,
         ),
+        reconcile: {
+          ok: invariants.ok,
+          diffs: invariants.diffs,
+        },
         serverTime: now.toISOString(),
       };
       return reply.code(200).send(payload);
     },
   );
+
+  app.get('/api/admin/orders', { preHandler: adminOnly }, async (req, reply) => {
+    const query = AdminOrdersQuery.parse(req.query);
+    const now = clock.now();
+
+    const params: unknown[] = [];
+    const addParam = (value: unknown): string => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+
+    const conditions: string[] = [];
+    if (query.offerId !== undefined) {
+      const p = addParam(query.offerId);
+      conditions.push(`o.offer_id = ${p}`);
+    }
+    if (query.status !== undefined) {
+      const p = addParam(query.status);
+      conditions.push(`o.status = ${p}::order_status`);
+    }
+    if (query.paymentStatus !== undefined) {
+      const p = addParam(query.paymentStatus);
+      conditions.push(`p.status = ${p}::pay_status`);
+    }
+
+    const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    const countRes = await pool.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total
+       FROM orders o
+       LEFT JOIN payments p ON p.order_id = o.id
+       ${whereSql}`,
+      params,
+    );
+    const total = countRes.rows[0]?.total ?? 0;
+
+    const offset = (query.page - 1) * query.pageSize;
+    const limitParam = addParam(query.pageSize);
+    const offsetParam = addParam(offset);
+
+    const listRes = await pool.query<{
+      id: string;
+      offer_id: string;
+      offer_title: string;
+      buyer_id: string;
+      buyer_username: string;
+      buyer_display_name: string;
+      recipient_id: string;
+      recipient_username: string;
+      recipient_display_name: string;
+      quantity: number;
+      serials: number[] | null;
+      amount_cents: number;
+      status: OrderStatus;
+      created_at: Date;
+      expires_at: Date;
+      confirmed_at: Date | null;
+      receipt_id: string | null;
+      payment_id: string | null;
+      payment_status: PayStatus | null;
+      payment_amount_cents: number | null;
+      payment_refund_ref: string | null;
+      payment_created_at: Date | null;
+      payment_updated_at: Date | null;
+    }>(
+      `SELECT
+         o.id, o.offer_id, off.title AS offer_title,
+         o.buyer_id, buyer.username AS buyer_username, buyer.display_name AS buyer_display_name,
+         o.recipient_id, recip.username AS recipient_username, recip.display_name AS recipient_display_name,
+         o.quantity, o.serials, o.amount_cents, o.status,
+         o.created_at, o.expires_at, o.confirmed_at, o.receipt_id,
+         p.id AS payment_id, p.status AS payment_status, p.amount_cents AS payment_amount_cents,
+         p.refund_ref AS payment_refund_ref, p.created_at AS payment_created_at, p.updated_at AS payment_updated_at
+       FROM orders o
+       JOIN offers off ON off.id = o.offer_id
+       JOIN users buyer ON buyer.id = o.buyer_id
+       JOIN users recip ON recip.id = o.recipient_id
+       LEFT JOIN payments p ON p.order_id = o.id
+       ${whereSql}
+       ORDER BY o.created_at DESC, o.id DESC
+       LIMIT ${limitParam} OFFSET ${offsetParam}`,
+      params,
+    );
+
+    const paymentIds = listRes.rows
+      .map((r) => r.payment_id)
+      .filter((id): id is string => id !== null);
+
+    const eventsByPayment = new Map<string, AdminWebhookEventDto[]>();
+    if (paymentIds.length > 0) {
+      const eventsRes = await pool.query<{
+        id: string;
+        payment_id: string;
+        provider_event_id: string;
+        event_type: string;
+        received_at: Date;
+        result: WebhookEventResult;
+      }>(
+        `SELECT id::text, payment_id, provider_event_id, event_type, received_at, result
+         FROM webhook_events
+         WHERE payment_id = ANY($1::uuid[])
+         ORDER BY received_at ASC, id ASC`,
+        [paymentIds],
+      );
+
+      for (const ev of eventsRes.rows) {
+        const list = eventsByPayment.get(ev.payment_id) ?? [];
+        list.push({
+          id: ev.id,
+          providerEventId: ev.provider_event_id,
+          eventType: ev.event_type,
+          receivedAt: ev.received_at.toISOString(),
+          result: ev.result,
+        });
+        eventsByPayment.set(ev.payment_id, list);
+      }
+    }
+
+    const items: AdminOrderDto[] = listRes.rows.map((row) => {
+      const refundedLate =
+        row.status !== OrderStatus.CONFIRMED &&
+        (row.payment_status === PayStatus.REFUND_PENDING ||
+          row.payment_status === PayStatus.REFUNDED);
+
+      return {
+        id: row.id,
+        offerId: row.offer_id,
+        offerTitle: row.offer_title,
+        buyer: {
+          id: row.buyer_id,
+          username: row.buyer_username,
+          displayName: row.buyer_display_name,
+        },
+        recipient: {
+          id: row.recipient_id,
+          username: row.recipient_username,
+          displayName: row.recipient_display_name,
+        },
+        isGift: row.buyer_id !== row.recipient_id,
+        quantity: row.quantity,
+        serials: row.serials,
+        amountCents: row.amount_cents,
+        status: row.status,
+        createdAt: row.created_at.toISOString(),
+        expiresAt: row.expires_at.toISOString(),
+        confirmedAt: row.confirmed_at ? row.confirmed_at.toISOString() : null,
+        receiptId: row.receipt_id,
+        refundedLate,
+        payment:
+          row.payment_id !== null
+            ? {
+                id: row.payment_id,
+                status: row.payment_status!,
+                amountCents: row.payment_amount_cents!,
+                refundRef: row.payment_refund_ref,
+                createdAt: row.payment_created_at!.toISOString(),
+                updatedAt: row.payment_updated_at!.toISOString(),
+              }
+            : null,
+        webhookEvents: row.payment_id ? (eventsByPayment.get(row.payment_id) ?? []) : [],
+      };
+    });
+
+    const payload: AdminOrdersResponse = {
+      items,
+      total,
+      page: query.page,
+      pageSize: query.pageSize,
+      serverTime: now.toISOString(),
+    };
+    return reply.code(200).send(payload);
+  });
 }

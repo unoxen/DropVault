@@ -8,7 +8,7 @@ import { HealthResponse } from '@dropvault/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
 import type pg from 'pg';
 import { registerSessionHook } from '../auth/middleware.js';
-import type { Clock } from '../clock.js';
+import { ControllableClock, type Clock } from '../clock.js';
 import type { AppConfig } from '../config.js';
 import {
   HttpRefundProviderClient,
@@ -21,6 +21,7 @@ import { registerAuthRoutes } from '../routes/auth.js';
 import { registerCatalogRoutes } from '../routes/catalog.js';
 import { registerInventoryRoutes } from '../routes/inventory.js';
 import { registerOrderRoutes } from '../routes/orders.js';
+import { registerTestControlRoutes } from '../routes/test-controls.js';
 import { registerWebhookRoutes } from '../routes/webhooks.js';
 import { registerErrorHandlers } from './errors.js';
 import { isApiOrTestPath } from './paths.js';
@@ -110,6 +111,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   registerOrderRoutes(app, { pool, clock });
   registerWebhookRoutes(app, { pool, clock, config, refundWorker });
   registerAdminRoutes(app, { pool, clock });
+  if (config.TEST_CONTROLS && clock instanceof ControllableClock) {
+    registerTestControlRoutes(app, { pool, clock, config, sweeper });
+  }
 
   app.get('/api/health', async (req, reply) => {
     const serverTime = clock.now().toISOString();
