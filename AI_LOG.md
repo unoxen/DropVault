@@ -68,6 +68,9 @@ Create a detailed prompt to implement bootstrap part, Docker stuff and the `AGEN
 ### Prompt 5
 continue
 
+### Prompt 6
+Create a detailed prompt for the step 2
+
 ## Conversation: DropVault Step 1 Bootstrap
 
 ### Prompt 1
@@ -376,10 +379,11 @@ DB schema and seed, Clock control and `/__test/*` routes, auth/sessions, invento
 4. **Open issues / risks** for step 2.
 ````
 
-## Conversation: DropVault Step 2 Schema + Seed
+## Conversation: DropVault Step 2 Schema And Seed
 
 ### Prompt 1
 ````
+`/goal` 
 # Prompt — DropVault Step 2: Schema + Seed
 
 > Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the planning conversation.
@@ -676,7 +680,7 @@ Verify `Dockerfile` does not need changes (`apps/api/dist` and `db` are already 
    - Verifies DB backstop constraints reject invalid writes with the expected PG error codes (`23514` check violation, `23505` unique violation):
      - `offers`: broken counter sum (`available + reserved + sold != total_stock`), negative `available_count`, `ends_at <= opens_at`, `price_cents <= 0`.
      - `units`: `available` with non-null `order_id`, `reserved` with null `order_id`, duplicate `(offer_id, serial)`.
-     - `orders`: `confirmed` with null `receipt_id`, `reserved` with non-null `receipt_id`, `confirmed` with null `confirmed_at`, `expires_at <= created_at`, duplicate `(buyer_id, idempotency_key)`.
+     - `orders`: `confirmed` with null `receipt_id`, `reserved` with null `receipt_id` (or non-null), `confirmed` with null `confirmed_at`, `expires_at <= created_at`, duplicate `(buyer_id, idempotency_key)`.
      - `player_offer_usage`: negative `held` or `purchased`.
      - `payments`: duplicate `order_id`.
      - `webhook_events`: invalid `result` value.
