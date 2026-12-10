@@ -110,6 +110,26 @@ Create a detailed prompt for the step 5
 ### Prompt 18
 Create a prompt to adress the listed issues
 
+### Prompt 19
+5 steps from the plan are impelemented
+`/adversarial-review` Review the current implementation
+
+### Prompt 20
+`/compact` summaraize the chat. Leave only sammary, the task attached document, and the plan
+
+### Prompt 21
+Create a detailed prompt for the step 6
+
+### Prompt 22
+Create a detailed prompt for the step 7
+
+### Prompt 23
+7 steps from the plan are impelemented
+`/adversarial-review` Review the current implementation
+
+### Prompt 24
+Qjsba8_HOY-skdUP3qqB2Qk
+
 ## Conversation: DropVault Step 1 Bootstrap
 
 ### Prompt 1
@@ -3664,4 +3684,26 @@ Append this prompt verbatim to `AI_LOG.md` in chronological order.
 6. `docs(ai-log): append step 7 prompt`
 
 When you finish implementation, validate it with using /test-audit
+````
+
+
+### Prompt 2
+````
+/goal 
+Address proposed fixes and add missing test cases
+
+After each fix and a new test case run /test-audit  to make sure no new issue comes up.
+````
+
+### Prompt 3
+````
+/goal 
+Address proposed fixes and add missing test cases
+
+After each fix and a new test case run /test-audit  to make sure no new issue comes up.
+````
+
+### Prompt 4
+````
+Update AI_LOG
 ````
