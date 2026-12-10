@@ -1,6 +1,7 @@
 import { ErrorCode, type ErrorBody } from '@dropvault/shared';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { ZodError } from 'zod';
+import { isApiOrTestPath } from './paths.js';
 
 export class AppError extends Error {
   readonly statusCode: number;
@@ -34,6 +35,7 @@ function sendError(
   code: ErrorCode,
   message: string,
 ): FastifyReply {
+  reply.header('Cache-Control', 'no-store');
   const body: ErrorBody = { code, message, requestId };
   return reply.code(statusCode).send(body);
 }
@@ -51,6 +53,11 @@ export function registerErrorHandlers(
       return sendError(reply, req.id, 400, ErrorCode.VALIDATION_FAILED, err.message);
     }
 
+    const statusCode = (err as FastifyError).statusCode;
+    if (typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500) {
+      return sendError(reply, req.id, statusCode, ErrorCode.VALIDATION_FAILED, err.message);
+    }
+
     if (isPgBusyError(err)) {
       reply.header('Retry-After', '1');
       return sendError(reply, req.id, 503, ErrorCode.SERVER_BUSY, 'Server is busy, please retry');
@@ -64,7 +71,7 @@ export function registerErrorHandlers(
     if (
       options.spaFallback &&
       req.method === 'GET' &&
-      !req.url.startsWith('/api') &&
+      !isApiOrTestPath(req.url) &&
       req.headers.accept?.includes('text/html')
     ) {
       return options.spaFallback(req, reply);

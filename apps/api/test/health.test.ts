@@ -200,6 +200,52 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
     expect(apiNotFound.headers['cache-control']).toBe('no-store');
     expect(ErrorBody.parse(apiNotFound.json()).code).toBe('NOT_FOUND');
 
+    const apiQueryNotFound = await app.inject({
+      method: 'GET',
+      url: '/api?probe=1',
+      headers: { accept: 'text/html' },
+    });
+    expect(apiQueryNotFound.statusCode).toBe(404);
+    expect(apiQueryNotFound.headers['cache-control']).toBe('no-store');
+    expect(ErrorBody.parse(apiQueryNotFound.json()).code).toBe('NOT_FOUND');
+
+    const apiStatusSpa = await app.inject({
+      method: 'GET',
+      url: '/api-status',
+      headers: { accept: 'text/html' },
+      cookies: { dv_session: 'ignored-spa-cookie' },
+    });
+    expect(apiStatusSpa.statusCode).toBe(200);
+    expect(apiStatusSpa.headers['cache-control']).toBe('no-cache');
+    expect(apiStatusSpa.body).toContain('<div id="root">');
+
+    const testMissing = await app.inject({
+      method: 'GET',
+      url: '/__test/missing',
+      headers: { accept: 'text/html' },
+    });
+    expect(testMissing.statusCode).toBe(404);
+    expect(testMissing.headers['cache-control']).toBe('no-store');
+    expect(ErrorBody.parse(testMissing.json()).code).toBe('NOT_FOUND');
+
+    const testQueryMissing = await app.inject({
+      method: 'GET',
+      url: '/__test?probe=1',
+      headers: { accept: 'text/html' },
+    });
+    expect(testQueryMissing.statusCode).toBe(404);
+    expect(testQueryMissing.headers['cache-control']).toBe('no-store');
+    expect(ErrorBody.parse(testQueryMissing.json()).code).toBe('NOT_FOUND');
+
+    const testingSpa = await app.inject({
+      method: 'GET',
+      url: '/__testing',
+      headers: { accept: 'text/html' },
+    });
+    expect(testingSpa.statusCode).toBe(200);
+    expect(testingSpa.headers['cache-control']).toBe('no-cache');
+    expect(testingSpa.body).toContain('<div id="root">');
+
     // Non-HTML Accept on unknown non-/api route must return 404 JSON, not index.html
     const jsonAcceptNotFound = await app.inject({
       method: 'GET',

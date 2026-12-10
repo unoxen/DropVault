@@ -14,6 +14,7 @@ import { registerAdminRoutes } from '../routes/admin.js';
 import { registerAuthRoutes } from '../routes/auth.js';
 import { registerCatalogRoutes } from '../routes/catalog.js';
 import { registerErrorHandlers } from './errors.js';
+import { isApiOrTestPath } from './paths.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -55,10 +56,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   app.addHook('onSend', async (req, reply) => {
     reply.header('x-request-id', req.id);
-    if (
-      (req.url === '/api' || req.url.startsWith('/api/')) &&
-      reply.getHeader('cache-control') === undefined
-    ) {
+    if (isApiOrTestPath(req.url) && reply.getHeader('cache-control') === undefined) {
       reply.header('Cache-Control', 'no-store');
     }
   });

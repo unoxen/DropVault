@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type pg from 'pg';
 import type { Clock } from '../clock.js';
 import { AppError } from '../http/errors.js';
+import { getPathname, isApiPath } from '../http/paths.js';
 import { SESSION_COOKIE_NAME, resolveSession } from './sessions.js';
 
 declare module 'fastify' {
@@ -15,8 +16,8 @@ export function registerSessionHook(app: FastifyInstance, pool: pg.Pool, clock: 
   app.decorateRequest('user', null);
 
   app.addHook('preHandler', async (req) => {
-    const pathname = req.url.split('?')[0] ?? req.url;
-    if (!(pathname === '/api' || pathname.startsWith('/api/'))) {
+    const pathname = getPathname(req.url);
+    if (!isApiPath(pathname)) {
       return;
     }
     if (pathname === '/api/health' || pathname === '/api/games') {

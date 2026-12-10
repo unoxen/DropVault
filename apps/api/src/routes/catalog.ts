@@ -100,8 +100,8 @@ export function registerCatalogRoutes(
   const { pool, clock } = deps;
 
   app.get('/api/games', async (_req, reply) => {
-    reply.header('Cache-Control', 'public, max-age=300');
     const res = await pool.query<GameDto>('SELECT id, slug, name FROM games ORDER BY name ASC');
+    reply.header('Cache-Control', 'public, max-age=300');
     const payload: GamesResponse = {
       games: res.rows,
       categories: Object.values(Category),
