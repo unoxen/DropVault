@@ -1,6 +1,7 @@
 import { Writable } from 'node:stream';
 import type pg from 'pg';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ControllableClock, SystemClock } from '../src/clock.js';
 import type { AppConfig } from '../src/config.js';
 import { createPool } from '../src/db/pool.js';
 import { buildServer } from '../src/http/server.js';
@@ -35,8 +36,8 @@ describe('bootstrapApp production seed guard and pool error logging', () => {
     const runMigrationsFn = vi.fn().mockResolvedValue([]);
     const seedDatabaseFn = vi.fn();
 
-    const { app, pool } = await bootstrapApp({
-      config: makeConfig({ APP_ENV: 'production' }),
+    const { app, pool, clock } = await bootstrapApp({
+      config: makeConfig({ APP_ENV: 'production', TEST_CONTROLS: false }),
       version: '0.1.0',
       migrationsDir: '/tmp/unused',
       runMigrationsFn,
@@ -47,6 +48,7 @@ describe('bootstrapApp production seed guard and pool error logging', () => {
       await pool.end();
     });
 
+    expect(clock).toBeInstanceOf(SystemClock);
     expect(runMigrationsFn).toHaveBeenCalledTimes(1);
     expect(seedDatabaseFn).not.toHaveBeenCalled();
   });
@@ -69,28 +71,44 @@ describe('bootstrapApp production seed guard and pool error logging', () => {
       orders: 10,
     });
 
-    const { app, pool } = await bootstrapApp({
-      config: makeConfig({ APP_ENV: 'local' }),
-      version: '0.1.0',
-      migrationsDir: '/tmp/unused',
-      createPoolFn: (cfg, opts) => createPool(cfg, opts),
-      runMigrationsFn,
-      seedDatabaseFn,
-      buildServerFn: (deps) => buildServer({ ...deps, loggerStream }),
-    });
-    cleanups.push(async () => {
-      await app.close();
-      await pool.end();
-    });
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { app, pool, clock } = await bootstrapApp({
+        config: makeConfig({
+          APP_ENV: 'local',
+          TEST_CONTROLS: true,
+          TEST_CONTROL_TOKEN: 'c'.repeat(32),
+        }),
+        version: '0.1.0',
+        migrationsDir: '/tmp/unused',
+        createPoolFn: (cfg, opts) => {
+          const created = createPool(cfg, opts);
+          // Emit before buildServerFn finishes to verify early-boot fallback logging does not crash.
+          created.emit('error', new Error('early idle disconnect'), {} as pg.PoolClient);
+          return created;
+        },
+        runMigrationsFn,
+        seedDatabaseFn,
+        buildServerFn: (deps) => buildServer({ ...deps, loggerStream }),
+      });
+      cleanups.push(async () => {
+        await app.close();
+        await pool.end();
+      });
 
-    expect(runMigrationsFn).toHaveBeenCalledTimes(1);
-    expect(seedDatabaseFn).toHaveBeenCalledTimes(1);
+      expect(clock).toBeInstanceOf(ControllableClock);
+      expect(consoleSpy).toHaveBeenCalledTimes(1);
+      expect(runMigrationsFn).toHaveBeenCalledTimes(1);
+      expect(seedDatabaseFn).toHaveBeenCalledTimes(1);
 
-    expect(() =>
-      pool.emit('error', new Error('idle disconnect test'), {} as pg.PoolClient),
-    ).not.toThrow();
-    const logs = logChunks.join('');
-    expect(logs).toContain('Idle PostgreSQL client error');
-    expect(logs).toContain('idle disconnect test');
+      expect(() =>
+        pool.emit('error', new Error('idle disconnect test'), {} as pg.PoolClient),
+      ).not.toThrow();
+      const logs = logChunks.join('');
+      expect(logs).toContain('Idle PostgreSQL client error');
+      expect(logs).toContain('idle disconnect test');
+    } finally {
+      consoleSpy.mockRestore();
+    }
   });
 });

@@ -193,7 +193,9 @@ describe('HTTP error handler contract', () => {
     });
     expect(malformedRes.statusCode).toBe(400);
     expect(malformedRes.headers['cache-control']).toBe('no-store');
-    expect(ErrorBody.parse(malformedRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+    const malformedBody = ErrorBody.parse(malformedRes.json());
+    expect(malformedBody.code).toBe(ErrorCode.VALIDATION_FAILED);
+    expect(malformedBody.requestId).toBe(malformedRes.headers['x-request-id']);
 
     const emptyRes = await app.inject({
       method: 'POST',
@@ -203,7 +205,9 @@ describe('HTTP error handler contract', () => {
     });
     expect(emptyRes.statusCode).toBe(400);
     expect(emptyRes.headers['cache-control']).toBe('no-store');
-    expect(ErrorBody.parse(emptyRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+    const emptyBody = ErrorBody.parse(emptyRes.json());
+    expect(emptyBody.code).toBe(ErrorCode.VALIDATION_FAILED);
+    expect(emptyBody.requestId).toBe(emptyRes.headers['x-request-id']);
 
     const unsupportedRes = await app.inject({
       method: 'POST',
@@ -213,7 +217,9 @@ describe('HTTP error handler contract', () => {
     });
     expect(unsupportedRes.statusCode).toBe(415);
     expect(unsupportedRes.headers['cache-control']).toBe('no-store');
-    expect(ErrorBody.parse(unsupportedRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+    const unsupportedBody = ErrorBody.parse(unsupportedRes.json());
+    expect(unsupportedBody.code).toBe(ErrorCode.VALIDATION_FAILED);
+    expect(unsupportedBody.requestId).toBe(unsupportedRes.headers['x-request-id']);
 
     const tooLargeRes = await app.inject({
       method: 'POST',
@@ -223,7 +229,9 @@ describe('HTTP error handler contract', () => {
     });
     expect(tooLargeRes.statusCode).toBe(413);
     expect(tooLargeRes.headers['cache-control']).toBe('no-store');
-    expect(ErrorBody.parse(tooLargeRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+    const tooLargeBody = ErrorBody.parse(tooLargeRes.json());
+    expect(tooLargeBody.code).toBe(ErrorCode.VALIDATION_FAILED);
+    expect(tooLargeBody.requestId).toBe(tooLargeRes.headers['x-request-id']);
 
     const textPlainRes = await app.inject({
       method: 'POST',
@@ -275,5 +283,18 @@ describe('HTTP error handler contract', () => {
     expect(errRes.statusCode).toBe(500);
     expect(errRes.headers['cache-control']).toBe('no-store');
     expect(ErrorBody.parse(errRes.json()).code).toBe(ErrorCode.INTERNAL);
+  });
+
+  it('overwrites pre-set cacheable Cache-Control headers with no-store on any error', async () => {
+    const app = createApp();
+    app.get('/api/pre-cached-fail', async (_req, reply) => {
+      reply.header('Cache-Control', 'public, max-age=300');
+      throw new AppError(400, ErrorCode.VALIDATION_FAILED, 'Bad input after header');
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/api/pre-cached-fail' });
+    expect(res.statusCode).toBe(400);
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(ErrorBody.parse(res.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
   });
 });

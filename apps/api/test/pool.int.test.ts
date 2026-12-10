@@ -150,4 +150,38 @@ describe.skipIf(!databaseUrl)('createPool and withTransaction integration', () =
       await app.close();
     }
   });
+
+  it('handles real pg_terminate_backend on an idle client via onError and recovers on next query', async () => {
+    const capturedErrors: Error[] = [];
+    const termPool = createPool(
+      { DATABASE_URL: targetDbUrl, DB_POOL_MAX: 1 },
+      { onError: (err) => capturedErrors.push(err) },
+    );
+
+    try {
+      const client = await termPool.connect();
+      let backendPid: number;
+      try {
+        const pidRes = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+        backendPid = pidRes.rows[0]!.pid;
+      } finally {
+        client.release();
+      }
+
+      await adminPool.query('SELECT pg_terminate_backend($1)', [backendPid]);
+
+      const deadline = Date.now() + 2_000;
+      while (capturedErrors.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      expect(capturedErrors.length).toBeGreaterThanOrEqual(1);
+      expect((capturedErrors[0] as { code?: string }).code).toBe('57P01');
+
+      const recoveryRes = await termPool.query<{ ok: number }>('SELECT 1 AS ok');
+      expect(recoveryRes.rows[0]?.ok).toBe(1);
+    } finally {
+      await termPool.end().catch(() => {});
+    }
+  });
 });

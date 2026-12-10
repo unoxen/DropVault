@@ -392,11 +392,21 @@ describe.skipIf(!databaseUrl)('seedDatabase integration', () => {
       },
     });
 
+    const skipLogs: Array<{ obj: Record<string, unknown>; msg: string }> = [];
     const second = await seedDatabase(
       spyMainPool,
       new FakeClock(new Date(baseNow.getTime() + 60_000)),
+      {
+        logger: {
+          info: (obj, msg) => {
+            skipLogs.push({ obj, msg });
+          },
+        },
+      },
     );
     expect(executedSql).toEqual(['SELECT EXISTS (SELECT 1 FROM games) AS seeded']);
+    expect(skipLogs).toHaveLength(1);
+    expect(skipLogs[0]!.msg).toBe('Database already seeded, skipping');
     expect(second).toEqual({
       seeded: false,
       games: 0,
