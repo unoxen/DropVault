@@ -140,11 +140,14 @@ export class WebhookDispatcher {
       const text = await res.text();
       if (text.length > 0) {
         try {
-          const parsed = JSON.parse(text) as Record<string, unknown>;
-          if (res.ok && typeof parsed.result === 'string') {
-            apiResult = parsed.result;
-          } else if (!res.ok && typeof parsed.code === 'string') {
-            apiResult = parsed.code;
+          const parsed: unknown = JSON.parse(text);
+          if (parsed !== null && typeof parsed === 'object') {
+            const obj = parsed as Record<string, unknown>;
+            if (res.ok && typeof obj.result === 'string') {
+              apiResult = obj.result;
+            } else if (!res.ok && typeof obj.code === 'string') {
+              apiResult = obj.code;
+            }
           }
         } catch {
           apiResult = null;
