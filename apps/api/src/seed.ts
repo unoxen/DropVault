@@ -74,6 +74,9 @@ async function main(): Promise<void> {
     options:
       '-c lock_timeout=3000 -c statement_timeout=5000 -c idle_in_transaction_session_timeout=10000',
   });
+  pool.on('error', (err) => {
+    console.error('Idle PostgreSQL client error', err);
+  });
 
   const logger = {
     info: (obj: Record<string, unknown>, msg: string) => {

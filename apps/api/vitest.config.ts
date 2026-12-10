@@ -12,6 +12,9 @@ if (!process.env.DATABASE_URL) {
 export default defineConfig({
   resolve: {
     conditions: ['@dropvault/source'],
+    alias: {
+      '@dropvault/shared': path.resolve(import.meta.dirname, '../../packages/shared/src/index.ts'),
+    },
   },
   test: {
     environment: 'node',

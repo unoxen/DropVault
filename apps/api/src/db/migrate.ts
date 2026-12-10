@@ -107,6 +107,9 @@ async function runCli(): Promise<void> {
   const migrationsDir =
     process.argv[2] ?? path.resolve(import.meta.dirname, '../../../../db/migrations');
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 });
+  pool.on('error', (err) => {
+    console.error('Idle PostgreSQL client error', err);
+  });
 
   try {
     const applied = await runMigrations(pool, migrationsDir, {
