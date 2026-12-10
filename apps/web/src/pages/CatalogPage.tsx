@@ -109,10 +109,14 @@ export function CatalogPage() {
 
   const minPriceCents = parseDollarsToCents(minPriceStr);
   const maxPriceCents = parseDollarsToCents(maxPriceStr);
+  const minPriceInvalid = minPriceStr.trim() !== '' && minPriceCents === undefined;
+  const maxPriceInvalid = maxPriceStr.trim() !== '' && maxPriceCents === undefined;
   const priceRangeError =
-    minPriceCents !== undefined && maxPriceCents !== undefined && minPriceCents > maxPriceCents
-      ? 'Min price must be less than or equal to max price.'
-      : null;
+    minPriceInvalid || maxPriceInvalid
+      ? 'Prices must be valid non-negative numbers.'
+      : minPriceCents !== undefined && maxPriceCents !== undefined && minPriceCents > maxPriceCents
+        ? 'Min price must be less than or equal to max price.'
+        : null;
 
   const updateParams = useCallback(
     (mutator: (sp: URLSearchParams) => void, resetPage = true) => {

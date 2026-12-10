@@ -54,14 +54,23 @@ export function OfferDetailPage() {
   const selectionSignature = useMemo(
     () =>
       JSON.stringify({
+        id,
         numberedMode,
         quantity,
         selectedSerials,
         isGift,
         recipientUsername: recipientUsername.trim(),
       }),
-    [numberedMode, quantity, selectedSerials, isGift, recipientUsername],
+    [id, numberedMode, quantity, selectedSerials, isGift, recipientUsername],
   );
+
+  useEffect(() => {
+    setSelectedSerials([]);
+    setQuantity(1);
+    setIsGift(false);
+    setRecipientUsername('');
+    setStaleSelectionNote(null);
+  }, [id]);
 
   const prevSignatureRef = useRef<string>(selectionSignature);
   useEffect(() => {

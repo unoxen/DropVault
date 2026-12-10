@@ -39,7 +39,7 @@ export function formatSerials(serials: number[] | null | undefined): string {
 }
 
 export function formatRemainingDuration(remainingMs: number): string {
-  const clamped = Math.max(0, Math.floor(remainingMs / 1000));
+  const clamped = Math.max(0, Math.ceil(remainingMs / 1000));
   const days = Math.floor(clamped / 86_400);
   const hours = Math.floor((clamped % 86_400) / 3600);
   const minutes = Math.floor((clamped % 3600) / 60);

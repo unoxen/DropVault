@@ -76,8 +76,12 @@ export function OrderDetailPage() {
     : undefined;
 
   const handleCheckout = async () => {
-    const res = await checkoutMutation.mutateAsync();
-    window.location.assign(res.payUrl);
+    try {
+      const res = await checkoutMutation.mutateAsync();
+      window.location.assign(res.payUrl);
+    } catch {
+      // Error surfaced via checkoutMutation.error in DvAlert
+    }
   };
 
   return (

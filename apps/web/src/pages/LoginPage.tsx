@@ -17,7 +17,13 @@ import { useLoginMutation, useMeQuery } from '../api/queries.js';
 import { DvAlert, DvButton, DvCard } from '../components/ui/index.js';
 
 export function isSafeNextPath(next: string | null): string {
-  if (next && next.startsWith('/') && !next.startsWith('//') && !next.includes('\\')) {
+  if (
+    next &&
+    next.startsWith('/') &&
+    !next.startsWith('//') &&
+    !next.includes('\\') &&
+    !/[\x00-\x1f\x7f]/.test(next)
+  ) {
     return next;
   }
   return '/';
@@ -58,8 +64,12 @@ export function LoginPage() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!username.trim() || !password) return;
-    await loginMutation.mutateAsync({ username: username.trim(), password });
-    navigate(safeNext, { replace: true });
+    try {
+      await loginMutation.mutateAsync({ username: username.trim(), password });
+      navigate(safeNext, { replace: true });
+    } catch {
+      // Error surfaced via loginMutation.error in DvAlert
+    }
   };
 
   return (
