@@ -232,7 +232,7 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
       expect(qWildcardRes.statusCode).toBe(200);
       expect(CatalogResponse.parse(qWildcardRes.json()).total).toBe(0);
 
-      // Invalid filter ranges
+      // Invalid filter ranges & pagination bounds
       const badPriceRes = await app.inject({
         method: 'GET',
         url: '/api/offers?minPriceCents=5000&maxPriceCents=1000',
@@ -246,6 +246,43 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
       });
       expect(badDateRes.statusCode).toBe(400);
       expect(ErrorBody.parse(badDateRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+
+      for (const badPageUrl of ['/api/offers?page=0', '/api/offers?pageSize=101']) {
+        const badPageRes = await app.inject({ method: 'GET', url: badPageUrl });
+        expect(badPageRes.statusCode).toBe(400);
+        expect(ErrorBody.parse(badPageRes.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+      }
+
+      // Additional sort modes (opens_at_desc, price_asc) and pagination page=2 disjointness
+      const opensDescRes = await app.inject({
+        method: 'GET',
+        url: '/api/offers?sort=opens_at_desc&pageSize=10',
+      });
+      expect(opensDescRes.statusCode).toBe(200);
+      const opensDescBody = CatalogResponse.parse(opensDescRes.json());
+      for (let i = 1; i < opensDescBody.items.length; i++) {
+        expect(Date.parse(opensDescBody.items[i]!.opensAt)).toBeLessThanOrEqual(
+          Date.parse(opensDescBody.items[i - 1]!.opensAt),
+        );
+      }
+
+      const priceAscPage1 = CatalogResponse.parse(
+        (
+          await app.inject({ method: 'GET', url: '/api/offers?sort=price_asc&page=1&pageSize=5' })
+        ).json(),
+      );
+      const priceAscPage2 = CatalogResponse.parse(
+        (
+          await app.inject({ method: 'GET', url: '/api/offers?sort=price_asc&page=2&pageSize=5' })
+        ).json(),
+      );
+      for (let i = 1; i < priceAscPage1.items.length; i++) {
+        expect(priceAscPage1.items[i]!.priceCents).toBeGreaterThanOrEqual(
+          priceAscPage1.items[i - 1]!.priceCents,
+        );
+      }
+      const page1Ids = new Set(priceAscPage1.items.map((i) => i.id));
+      expect(priceAscPage2.items.every((i) => !page1Ids.has(i.id))).toBe(true);
 
       // Advance Clock by +6 minutes: +5m drop flips from upcoming to live without any DB write
       clock.advance(6 * 60_000);
@@ -306,65 +343,120 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
       });
       const p2Cookie = extractSessionCookie(p2Login.headers['set-cookie']);
 
-      // Reserve serial #1 for player1 directly in DB to verify unit state projection & zero leakage
-      const orderId = randomUUID();
+      // Reserve serial #1 and sell serial #2 for player1 directly in DB, then clean up in finally
+      const reservedOrderId = randomUUID();
+      const soldOrderId = randomUUID();
+      const receiptId = `rcpt_${randomUUID().replace(/-/g, '')}`;
       const now = clock.now();
-      await pool.query(
-        `INSERT INTO orders (
-           id, offer_id, buyer_id, recipient_id, quantity, serials,
-           amount_cents, status, expires_at, created_at, idempotency_key
-         )
-         VALUES ($1, $2, $3, $3, 1, ARRAY[1], 1000, 'reserved', $4, $5, $6)`,
-        [orderId, numberedRow.id, p1Id, new Date(now.getTime() + 420_000), now, randomUUID()],
-      );
-      await pool.query(
-        `UPDATE units SET status = 'reserved', order_id = $1
-         WHERE offer_id = $2 AND serial = 1`,
-        [orderId, numberedRow.id],
-      );
-      await pool.query(
-        `INSERT INTO player_offer_usage (offer_id, player_id, held, purchased)
-         VALUES ($1, $2, 1, 0)
-         ON CONFLICT (offer_id, player_id) DO UPDATE SET held = player_offer_usage.held + 1`,
-        [numberedRow.id, p1Id],
-      );
 
-      // Player1 sees serial #1 as reserved_by_me and myUsage populated
-      const p1DetailRes = await app.inject({
-        method: 'GET',
-        url: `/api/offers/${numberedRow.id}`,
-        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
-      });
-      expect(p1DetailRes.statusCode).toBe(200);
-      const p1Detail = OfferDetailResponse.parse(p1DetailRes.json());
-      expect(p1Detail.units[0]).toEqual({ serial: 1, state: 'reserved_by_me' });
-      expect(p1Detail.myUsage).not.toBeNull();
-      expect(p1Detail.myUsage!.held).toBeGreaterThanOrEqual(1);
-      expect(p1DetailRes.body).not.toContain(orderId);
-      expect(p1DetailRes.body).not.toContain('buyerId');
-      expect(p1DetailRes.body).not.toContain('orderId');
+      try {
+        await pool.query(
+          `INSERT INTO orders (
+             id, offer_id, buyer_id, recipient_id, quantity, serials,
+             amount_cents, status, expires_at, created_at, idempotency_key
+           )
+           VALUES ($1, $2, $3, $3, 1, ARRAY[1], 1000, 'reserved', $4, $5, $6)`,
+          [
+            reservedOrderId,
+            numberedRow.id,
+            p1Id,
+            new Date(now.getTime() + 420_000),
+            now,
+            randomUUID(),
+          ],
+        );
+        await pool.query(
+          `INSERT INTO orders (
+             id, offer_id, buyer_id, recipient_id, quantity, serials,
+             amount_cents, status, expires_at, created_at, confirmed_at, idempotency_key, receipt_id
+           )
+           VALUES ($1, $2, $3, $3, 1, ARRAY[2], 1000, 'confirmed', $4, $5, $5, $6, $7)`,
+          [
+            soldOrderId,
+            numberedRow.id,
+            p1Id,
+            new Date(now.getTime() + 420_000),
+            now,
+            randomUUID(),
+            receiptId,
+          ],
+        );
+        await pool.query(
+          `UPDATE units SET status = 'reserved', order_id = $1
+           WHERE offer_id = $2 AND serial = 1`,
+          [reservedOrderId, numberedRow.id],
+        );
+        await pool.query(
+          `UPDATE units SET status = 'sold', order_id = $1
+           WHERE offer_id = $2 AND serial = 2`,
+          [soldOrderId, numberedRow.id],
+        );
+        await pool.query(
+          `INSERT INTO player_offer_usage (offer_id, player_id, held, purchased)
+           VALUES ($1, $2, 1, 1)
+           ON CONFLICT (offer_id, player_id) DO UPDATE
+           SET held = player_offer_usage.held + 1,
+               purchased = player_offer_usage.purchased + 1`,
+          [numberedRow.id, p1Id],
+        );
 
-      // Player2 sees serial #1 as reserved_by_others
-      const p2DetailRes = await app.inject({
-        method: 'GET',
-        url: `/api/offers/${numberedRow.id}`,
-        cookies: { [SESSION_COOKIE_NAME]: p2Cookie },
-      });
-      expect(p2DetailRes.statusCode).toBe(200);
-      const p2Detail = OfferDetailResponse.parse(p2DetailRes.json());
-      expect(p2Detail.units[0]).toEqual({ serial: 1, state: 'reserved_by_others' });
-      expect(p2DetailRes.body).not.toContain(orderId);
-      expect(p2DetailRes.body).not.toContain(p1Id);
+        // Player1 sees serial #1 as reserved_by_me, #2 as sold, and myUsage populated
+        const p1DetailRes = await app.inject({
+          method: 'GET',
+          url: `/api/offers/${numberedRow.id}`,
+          cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+        });
+        expect(p1DetailRes.statusCode).toBe(200);
+        const p1Detail = OfferDetailResponse.parse(p1DetailRes.json());
+        expect(p1Detail.units[0]).toEqual({ serial: 1, state: 'reserved_by_me' });
+        expect(p1Detail.units[1]).toEqual({ serial: 2, state: 'sold' });
+        expect(p1Detail.myUsage).not.toBeNull();
+        expect(p1Detail.myUsage!.held).toBeGreaterThanOrEqual(1);
+        expect(p1Detail.myUsage!.purchased).toBeGreaterThanOrEqual(1);
+        expect(p1DetailRes.body).not.toContain(reservedOrderId);
+        expect(p1DetailRes.body).not.toContain(soldOrderId);
+        expect(p1DetailRes.body).not.toContain(receiptId);
+        expect(p1DetailRes.body).not.toContain('buyerId');
+        expect(p1DetailRes.body).not.toContain('orderId');
 
-      // Anonymous sees serial #1 as reserved_by_others and myUsage: null
-      const anonDetailRes = await app.inject({
-        method: 'GET',
-        url: `/api/offers/${numberedRow.id}`,
-      });
-      expect(anonDetailRes.statusCode).toBe(200);
-      const anonDetail = OfferDetailResponse.parse(anonDetailRes.json());
-      expect(anonDetail.units[0]).toEqual({ serial: 1, state: 'reserved_by_others' });
-      expect(anonDetail.myUsage).toBeNull();
+        // Player2 sees serial #1 as reserved_by_others and #2 as sold
+        const p2DetailRes = await app.inject({
+          method: 'GET',
+          url: `/api/offers/${numberedRow.id}`,
+          cookies: { [SESSION_COOKIE_NAME]: p2Cookie },
+        });
+        expect(p2DetailRes.statusCode).toBe(200);
+        const p2Detail = OfferDetailResponse.parse(p2DetailRes.json());
+        expect(p2Detail.units[0]).toEqual({ serial: 1, state: 'reserved_by_others' });
+        expect(p2Detail.units[1]).toEqual({ serial: 2, state: 'sold' });
+        expect(p2DetailRes.body).not.toContain(reservedOrderId);
+        expect(p2DetailRes.body).not.toContain(soldOrderId);
+        expect(p2DetailRes.body).not.toContain(p1Id);
+
+        // Anonymous sees serial #1 as reserved_by_others, #2 as sold, and myUsage: null
+        const anonDetailRes = await app.inject({
+          method: 'GET',
+          url: `/api/offers/${numberedRow.id}`,
+        });
+        expect(anonDetailRes.statusCode).toBe(200);
+        const anonDetail = OfferDetailResponse.parse(anonDetailRes.json());
+        expect(anonDetail.units[0]).toEqual({ serial: 1, state: 'reserved_by_others' });
+        expect(anonDetail.units[1]).toEqual({ serial: 2, state: 'sold' });
+        expect(anonDetail.myUsage).toBeNull();
+      } finally {
+        await pool.query(
+          `UPDATE units SET status = 'available', order_id = NULL
+           WHERE offer_id = $1 AND serial IN (1, 2)`,
+          [numberedRow.id],
+        );
+        await pool.query('DELETE FROM orders WHERE id = ANY($1::uuid[])', [
+          [reservedOrderId, soldOrderId],
+        ]);
+        await pool.query('DELETE FROM player_offer_usage WHERE offer_id = $1 AND player_id = $2', [
+          numberedRow.id,
+          p1Id,
+        ]);
+      }
 
       // Invalid UUID and unknown UUID
       const badUuid = await app.inject({ method: 'GET', url: '/api/offers/not-a-uuid' });

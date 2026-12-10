@@ -240,7 +240,11 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
 
     app.get('/api/log-probe', async (req) => {
       req.log.info(
-        { req: { headers: req.headers }, payload: { password: 'raw-secret-password-999' } },
+        {
+          req: { headers: req.headers },
+          res: { headers: { 'set-cookie': ['dv_session=raw-set-cookie-000'] } },
+          payload: { password: 'raw-secret-password-999' },
+        },
         'probe log',
       );
       return { ok: true };
@@ -264,5 +268,6 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
     expect(output).not.toContain('raw-cookie-token-456');
     expect(output).not.toContain('raw-test-token-789');
     expect(output).not.toContain('raw-secret-password-999');
+    expect(output).not.toContain('raw-set-cookie-000');
   });
 });

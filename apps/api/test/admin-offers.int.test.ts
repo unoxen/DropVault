@@ -234,7 +234,10 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
         { ...validPooledPayload, endsAt: opensAt },
         { ...validPooledPayload, gameId: randomUUID() },
         { ...validPooledPayload, totalStock: 0 },
+        { ...validPooledPayload, totalStock: 100_001 },
         { ...validPooledPayload, stockType: 'numbered', totalStock: 10_001 },
+        { ...validPooledPayload, priceCents: 0 },
+        { ...validPooledPayload, perPlayerLimit: 0 },
       ];
       for (const payload of invalidCases) {
         const res = await app.inject({
@@ -246,6 +249,43 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
         expect(res.statusCode).toBe(400);
         expect(ErrorBody.parse(res.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
       }
+
+      // Admin stock endpoint error cases: 400 invalid UUID, 404 unknown UUID
+      const badStockId = await app.inject({
+        method: 'GET',
+        url: '/api/admin/offers/not-a-uuid/stock',
+        cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+      });
+      expect(badStockId.statusCode).toBe(400);
+      expect(ErrorBody.parse(badStockId.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+
+      const missingStockId = await app.inject({
+        method: 'GET',
+        url: `/api/admin/offers/${randomUUID()}/stock`,
+        cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+      });
+      expect(missingStockId.statusCode).toBe(404);
+      expect(ErrorBody.parse(missingStockId.json()).code).toBe(ErrorCode.NOT_FOUND);
+
+      // Clock-driven dropState transitions on /stock: upcoming -> live -> ended
+      expect(pooledStock.dropState).toBe('upcoming');
+      clock.advance(120_000); // +2 min (past opensAt)
+      const liveStockRes = await app.inject({
+        method: 'GET',
+        url: `/api/admin/offers/${pooledCreated.id}/stock`,
+        cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+      });
+      expect(liveStockRes.statusCode).toBe(200);
+      expect(OfferStockResponse.parse(liveStockRes.json()).dropState).toBe('live');
+
+      clock.advance(3_600_000); // +60 min (past endsAt)
+      const endedStockRes = await app.inject({
+        method: 'GET',
+        url: `/api/admin/offers/${pooledCreated.id}/stock`,
+        cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+      });
+      expect(endedStockRes.statusCode).toBe(200);
+      expect(OfferStockResponse.parse(endedStockRes.json()).dropState).toBe('ended');
     } finally {
       await app.close();
     }

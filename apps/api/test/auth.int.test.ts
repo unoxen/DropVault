@@ -211,4 +211,38 @@ describe.skipIf(!databaseUrl)('Auth & session integration', () => {
       await app.close();
     }
   });
+
+  it('validates login payload, supports idempotent logout without cookie, and sets Secure cookie for https', async () => {
+    const app = buildServer({
+      config: makeConfig(dbUrl, { PUBLIC_APP_URL: 'https://dropvault.example.com' }),
+      pool,
+      clock: new ControllableClock(),
+      version: '0.1.0',
+    });
+
+    try {
+      const emptyLogin = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: '   ', password: '' },
+      });
+      expect(emptyLogin.statusCode).toBe(400);
+      expect(ErrorBody.parse(emptyLogin.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+
+      const anonLogout = await app.inject({ method: 'POST', url: '/api/auth/logout' });
+      expect(anonLogout.statusCode).toBe(204);
+
+      const httpsLogin = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'player1', password: 'player1234' },
+      });
+      expect(httpsLogin.statusCode).toBe(200);
+      const cookieStr = String(httpsLogin.headers['set-cookie']);
+      expect(cookieStr).toContain('Secure');
+      expect(cookieStr).toContain('HttpOnly');
+    } finally {
+      await app.close();
+    }
+  });
 });
