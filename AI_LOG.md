@@ -1252,7 +1252,7 @@ Return only a severity table (`Blocker`, `Risk`, `Minor`) and missing test cases
 
 After each fix and a new test case run test-audit to make sure no new issue comes up.
 
-## DropVault Pre-Step 4 Hardening Prompt
+## Conversation: DropVault Pre-Step 4 Hardening Prompt
 
 ### Prompt 1
 ````
@@ -1382,7 +1382,7 @@ Address proposed fixes and add missing test cases
 After each fix and a new test case run `/test-audit`  to make sure no new issue comes up.
 
 
-## DropVault Step 4 Inventory, Payments, Webhooks, Refunds, Gifts And Test Controls
+## Conversation: DropVault Step 4 Inventory, Payments, Webhooks, Refunds, Gifts And Test Controls
 
 ### Prompt 1
 ````
@@ -2325,7 +2325,7 @@ Address proposed fixes and add missing test cases
 After each fix and a new test case run `/test-audit`  to make sure no new issue comes up.
 
 
-## DropVault Step 5 Mock Payment Provider
+## Conversation: DropVault Step 5 Mock Payment Provider
 
 ### Prompt 1
 ````
@@ -2844,7 +2844,7 @@ When you finish implementation, validate it with using /test-audit
 ````
 
 
-## DropVault Step 6 Proof Tests, Reporter, scripts/verify.sh And Verify Skills
+## Conversation: DropVault Step 6 Proof Tests, Reporter, scripts/verify.sh And Verify Skills
 
 ### Prompt 1
 ````
