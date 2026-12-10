@@ -645,6 +645,25 @@ export async function seedDatabase(
   const now = clock.now();
   const reset = options.reset ?? false;
 
+  if (!reset) {
+    const preCheck = await pool.query<{ seeded: boolean }>(
+      'SELECT EXISTS (SELECT 1 FROM games) AS seeded',
+    );
+    if (preCheck.rows[0]?.seeded) {
+      const result: SeedResult = {
+        seeded: false,
+        games: 0,
+        offers: 0,
+        units: 0,
+        users: 0,
+        orders: 0,
+      };
+      const durationMs = Math.round(performance.now() - startedAt);
+      options.logger?.info({ ...result, durationMs }, 'Database already seeded, skipping');
+      return result;
+    }
+  }
+
   // Compute all scrypt password hashes before opening any DB connection/transaction.
   const passwordHashes = await Promise.all(
     ACCOUNT_SPECS.map((account) => hashPassword(account.password)),

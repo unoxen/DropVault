@@ -376,10 +376,27 @@ describe.skipIf(!databaseUrl)('seedDatabase integration', () => {
       [baseNow.toISOString()],
     );
 
+    const executedSql: string[] = [];
+    const spyMainPool = new Proxy(mainPool, {
+      get(target, prop, receiver) {
+        if (prop === 'query') {
+          return (...args: unknown[]) => {
+            const first = args[0];
+            const sql =
+              typeof first === 'string' ? first : ((first as { text?: string }).text ?? '');
+            executedSql.push(sql);
+            return (target.query as (...a: unknown[]) => unknown)(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
     const second = await seedDatabase(
-      mainPool,
+      spyMainPool,
       new FakeClock(new Date(baseNow.getTime() + 60_000)),
     );
+    expect(executedSql).toEqual(['SELECT EXISTS (SELECT 1 FROM games) AS seeded']);
     expect(second).toEqual({
       seeded: false,
       games: 0,

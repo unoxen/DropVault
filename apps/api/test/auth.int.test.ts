@@ -273,4 +273,84 @@ describe.skipIf(!databaseUrl)('Auth & session integration', () => {
       await app.close();
     }
   });
+
+  it('revokes prior session when logging in again with an existing session cookie', async () => {
+    const app = buildServer({
+      config: makeConfig(dbUrl),
+      pool,
+      clock: new ControllableClock(),
+      version: '0.1.0',
+    });
+
+    try {
+      const adminLogin = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'admin', password: 'admin1234' },
+      });
+      expect(adminLogin.statusCode).toBe(200);
+      const adminCookieStr = String(adminLogin.headers['set-cookie']);
+      const adminToken = adminCookieStr.split(';')[0]!.split('=')[1]!;
+      const adminHash = hashSessionToken(adminToken);
+
+      const adminMe = await app.inject({
+        method: 'GET',
+        url: '/api/auth/me',
+        cookies: { [SESSION_COOKIE_NAME]: adminToken },
+      });
+      expect(adminMe.statusCode).toBe(200);
+      expect(AuthResponse.parse(adminMe.json()).user.username).toBe('admin');
+
+      // A failed login attempt with an existing cookie must NOT revoke the valid session
+      const failedRelogin = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        cookies: { [SESSION_COOKIE_NAME]: adminToken },
+        payload: { username: 'player1', password: 'wrong-password' },
+      });
+      expect(failedRelogin.statusCode).toBe(401);
+      const adminStillValid = await app.inject({
+        method: 'GET',
+        url: '/api/auth/me',
+        cookies: { [SESSION_COOKIE_NAME]: adminToken },
+      });
+      expect(adminStillValid.statusCode).toBe(200);
+
+      const playerLogin = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        cookies: { [SESSION_COOKIE_NAME]: adminToken },
+        payload: { username: 'player1', password: 'player1234' },
+      });
+      expect(playerLogin.statusCode).toBe(200);
+      const playerCookieStr = String(playerLogin.headers['set-cookie']);
+      const playerToken = playerCookieStr.split(';')[0]!.split('=')[1]!;
+
+      const playerMe = await app.inject({
+        method: 'GET',
+        url: '/api/auth/me',
+        cookies: { [SESSION_COOKIE_NAME]: playerToken },
+      });
+      expect(playerMe.statusCode).toBe(200);
+      expect(AuthResponse.parse(playerMe.json()).user.username).toBe('player1');
+
+      const oldAdminMe = await app.inject({
+        method: 'GET',
+        url: '/api/auth/me',
+        cookies: { [SESSION_COOKIE_NAME]: adminToken },
+      });
+      expect(oldAdminMe.statusCode).toBe(401);
+      expect(ErrorBody.parse(oldAdminMe.json()).code).toBe(ErrorCode.UNAUTHORIZED);
+
+      const remainingOldRows = (
+        await pool.query<{ cnt: number }>(
+          'SELECT COUNT(*)::int AS cnt FROM sessions WHERE token_hash = $1',
+          [adminHash],
+        )
+      ).rows[0]!.cnt;
+      expect(remainingOldRows).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
 });

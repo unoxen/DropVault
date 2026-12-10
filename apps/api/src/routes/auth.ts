@@ -56,6 +56,11 @@ export function registerAuthRoutes(
       throw new AppError(401, ErrorCode.INVALID_CREDENTIALS, 'Invalid username or password');
     }
 
+    const previousToken = req.cookies[SESSION_COOKIE_NAME];
+    if (typeof previousToken === 'string' && previousToken.length > 0) {
+      await deleteSession(pool, previousToken);
+    }
+
     const { rawToken } = await createSession(pool, clock, row.id, config.SESSION_TTL_HOURS);
     reply.setCookie(SESSION_COOKIE_NAME, rawToken, cookieOptions(config));
 
