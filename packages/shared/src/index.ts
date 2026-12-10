@@ -210,6 +210,8 @@ const emptyToUndefined = (val: unknown): unknown => {
   return val;
 };
 
+const PG_INT4_MAX = 2_147_483_647;
+
 export const CatalogQuery = z
   .object({
     q: z.preprocess(
@@ -219,12 +221,18 @@ export const CatalogQuery = z
     game: parseMultiSelect(z.string().min(1)),
     category: parseMultiSelect(CategorySchema),
     state: parseMultiSelect(DropStateSchema),
-    minPriceCents: z.preprocess(emptyToUndefined, z.coerce.number().int().nonnegative().optional()),
-    maxPriceCents: z.preprocess(emptyToUndefined, z.coerce.number().int().nonnegative().optional()),
+    minPriceCents: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().nonnegative().max(PG_INT4_MAX).optional(),
+    ),
+    maxPriceCents: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().nonnegative().max(PG_INT4_MAX).optional(),
+    ),
     opensFrom: z.preprocess(emptyToUndefined, z.string().datetime({ offset: true }).optional()),
     opensTo: z.preprocess(emptyToUndefined, z.string().datetime({ offset: true }).optional()),
     sort: z.preprocess(emptyToUndefined, CatalogSortSchema.default(CatalogSort.OPENS_AT_ASC)),
-    page: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).default(1)),
+    page: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(100_000).default(1)),
     pageSize: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(100).default(24)),
   })
   .superRefine((val, ctx) => {
@@ -334,10 +342,10 @@ export const CreateOfferRequest = z
     title: z.string().trim().min(1).max(160),
     description: z.string().trim().max(2000).default(''),
     category: CategorySchema,
-    priceCents: z.number().int().positive(),
+    priceCents: z.number().int().positive().max(10_000_000),
     stockType: StockTypeSchema,
     totalStock: z.number().int().positive(),
-    perPlayerLimit: z.number().int().positive(),
+    perPlayerLimit: z.number().int().positive().max(100_000),
     opensAt: z.string().datetime({ offset: true }),
     endsAt: z.string().datetime({ offset: true }),
   })
@@ -355,6 +363,13 @@ export const CreateOfferRequest = z
         code: z.ZodIssueCode.custom,
         path: ['totalStock'],
         message: `totalStock for ${val.stockType} offers cannot exceed ${maxStock}`,
+      });
+    }
+    if (val.priceCents * Math.min(val.perPlayerLimit, val.totalStock) > PG_INT4_MAX) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['priceCents'],
+        message: 'Maximum order amount exceeds int4 limit',
       });
     }
   });

@@ -258,7 +258,10 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
         { ...validPooledPayload, totalStock: 100_001 },
         { ...validPooledPayload, stockType: 'numbered', totalStock: 10_001 },
         { ...validPooledPayload, priceCents: 0 },
+        { ...validPooledPayload, priceCents: 3_000_000_000 },
         { ...validPooledPayload, perPlayerLimit: 0 },
+        { ...validPooledPayload, perPlayerLimit: 3_000_000_000 },
+        { ...validPooledPayload, priceCents: 10_000_000, perPlayerLimit: 215, totalStock: 500 },
       ];
       for (const payload of invalidCases) {
         const res = await app.inject({

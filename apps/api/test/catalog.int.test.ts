@@ -331,11 +331,14 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
         '/api/offers?minPriceCents=5000&maxPriceCents=1000',
         `/api/offers?opensFrom=${encodeURIComponent(opensTo)}&opensTo=${encodeURIComponent(opensFrom)}`,
         '/api/offers?page=0',
+        '/api/offers?page=10000000000000000',
         '/api/offers?pageSize=101',
         '/api/offers?category=bogus',
         '/api/offers?state=bogus',
         '/api/offers?sort=bogus',
         '/api/offers?minPriceCents=-1',
+        '/api/offers?minPriceCents=3000000000',
+        '/api/offers?maxPriceCents=3000000000',
       ]) {
         const badRes = await app.inject({ method: 'GET', url: badUrl });
         expect(badRes.statusCode).toBe(400);
