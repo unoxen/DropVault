@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "customConditions": ["@dropvault/source"],
+    "noEmit": true
+  },
+  "include": ["src", "*.proof.ts", "vitest.config.ts"]
+}
