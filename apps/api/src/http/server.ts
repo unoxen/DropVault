@@ -13,6 +13,7 @@ import type { AppConfig } from '../config.js';
 import { registerAdminRoutes } from '../routes/admin.js';
 import { registerAuthRoutes } from '../routes/auth.js';
 import { registerCatalogRoutes } from '../routes/catalog.js';
+import { registerInventoryRoutes } from '../routes/inventory.js';
 import { registerErrorHandlers } from './errors.js';
 import { isApiOrTestPath } from './paths.js';
 
@@ -65,6 +66,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   registerSessionHook(app, pool, clock);
   registerAuthRoutes(app, { pool, clock, config });
   registerCatalogRoutes(app, { pool, clock });
+  registerInventoryRoutes(app, { pool, clock, config });
   registerAdminRoutes(app, { pool, clock });
 
   app.get('/api/health', async (req, reply) => {
