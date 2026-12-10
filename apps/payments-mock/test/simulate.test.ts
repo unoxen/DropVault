@@ -11,6 +11,7 @@ import {
   buildWebhookSignaturePayload,
 } from '@dropvault/shared';
 import type { PaymentsMockConfig } from '../src/config.js';
+import { WebhookDispatcher } from '../src/dispatcher.js';
 import { buildServer } from '../src/http/server.js';
 import { MockStore } from '../src/state.js';
 
@@ -538,5 +539,120 @@ describe('payments-mock /simulate and /deliveries', () => {
       store.getDeliveries(p2).map((d) => d.eventId),
       ['e2', 'e3'],
     );
+  });
+
+  it('aborts actively in-flight async fetch on app.close() promptly and skips remaining steps', async () => {
+    let fetchCalls = 0;
+    let observedSignal: AbortSignal | undefined;
+    let fetchStartedResolve!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      fetchStartedResolve = resolve;
+    });
+
+    const fetchFn: typeof fetch = (_input, init) => {
+      fetchCalls += 1;
+      observedSignal = init?.signal ?? undefined;
+      fetchStartedResolve();
+      return new Promise<Response>((_resolve, reject) => {
+        if (observedSignal?.aborted) {
+          reject(observedSignal.reason ?? new Error('aborted'));
+          return;
+        }
+        observedSignal?.addEventListener(
+          'abort',
+          () => {
+            reject(observedSignal?.reason ?? new Error('aborted'));
+          },
+          { once: true },
+        );
+      });
+    };
+
+    const app = buildServer(config, { fetchFn });
+    const paymentId = randomUUID();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/simulate',
+      headers: { 'x-api-key': config.PROVIDER_API_KEY },
+      payload: {
+        paymentId,
+        amountCents: 1500,
+        mode: 'async',
+        script: [{ type: 'payment.succeeded' }, { type: 'payment.failed' }],
+      },
+    });
+    assert.equal(res.statusCode, 202);
+
+    await fetchStarted;
+    assert.equal(fetchCalls, 1);
+    assert.equal(observedSignal?.aborted, false);
+
+    const startMs = performance.now();
+    await app.close();
+    const elapsedMs = performance.now() - startMs;
+
+    assert.ok(elapsedMs < 500, `expected immediate close, took ${elapsedMs}ms`);
+    assert.equal(observedSignal?.aborted, true);
+    assert.equal(fetchCalls, 1);
+  });
+
+  it('does not record a bogus delivery in store when in-flight async fetch is aborted by close()', async () => {
+    const store = new MockStore();
+    const logger = {
+      infoCalls: [] as unknown[],
+      warnCalls: [] as unknown[],
+      errorCalls: [] as unknown[],
+      info(obj: Record<string, unknown>, msg: string) {
+        this.infoCalls.push({ obj, msg });
+      },
+      warn(obj: Record<string, unknown>, msg: string) {
+        this.warnCalls.push({ obj, msg });
+      },
+      error(obj: Record<string, unknown>, msg: string) {
+        this.errorCalls.push({ obj, msg });
+      },
+    };
+
+    let fetchStartedResolve!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => {
+      fetchStartedResolve = resolve;
+    });
+
+    const dispatcher = new WebhookDispatcher({
+      config,
+      store,
+      logger,
+      fetchFn: (_input, init) => {
+        fetchStartedResolve();
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(init.signal?.reason ?? new Error('aborted')),
+            { once: true },
+          );
+        });
+      },
+    });
+
+    const paymentId = randomUUID();
+    dispatcher.runScriptAsync({
+      paymentId,
+      amountCents: 2000,
+      requestId: randomUUID(),
+      script: [
+        { type: 'payment.succeeded', delayMs: 0, tamperSignature: false },
+        { type: 'payment.failed', delayMs: 0, tamperSignature: false },
+      ],
+    });
+
+    await fetchStarted;
+    const startMs = performance.now();
+    await dispatcher.close();
+    const elapsedMs = performance.now() - startMs;
+
+    assert.ok(elapsedMs < 500, `expected immediate close, took ${elapsedMs}ms`);
+    assert.deepEqual(store.getDeliveries(paymentId), []);
+    assert.equal(logger.infoCalls.length, 0);
+    assert.equal(logger.errorCalls.length, 0);
   });
 });

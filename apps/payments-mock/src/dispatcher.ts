@@ -35,6 +35,7 @@ export class WebhookDispatcher {
   private readonly nowMs: () => number;
   private readonly activeTimers = new Set<PendingTimer>();
   private readonly inFlightAsync = new Set<Promise<void>>();
+  private readonly closeController = new AbortController();
   private closed = false;
 
   constructor(options: WebhookDispatcherOptions) {
@@ -133,7 +134,7 @@ export class WebhookDispatcher {
           'x-request-id': requestId,
         },
         body: rawBody,
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.any([this.closeController.signal, AbortSignal.timeout(10_000)]),
       });
       httpStatus = res.status;
 
@@ -154,6 +155,9 @@ export class WebhookDispatcher {
         }
       }
     } catch (err) {
+      if (this.closed) {
+        return null;
+      }
       error = err instanceof Error ? err.message : String(err);
     }
 
@@ -252,6 +256,7 @@ export class WebhookDispatcher {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.closeController.abort();
     for (const entry of [...this.activeTimers]) {
       clearTimeout(entry.timer);
       entry.cancel();
