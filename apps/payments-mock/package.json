@@ -11,6 +11,7 @@
     "test": "tsx --conditions=@dropvault/source --test test/*.test.ts"
   },
   "dependencies": {
+    "@dropvault/shared": "workspace:*",
     "fastify": "^5.2.1",
     "pino": "^9.6.0",
     "zod": "^3.24.2"
