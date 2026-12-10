@@ -2303,3 +2303,398 @@ Afret implementation use /test-audit
 Address proposed fixes and add missing test cases
 
 After each fix and a new test case run `/test-audit`  to make sure no new issue comes up.
+
+
+## DropVault Step 5 Mock Payment Provider
+
+### Prompt 1
+````
+/goal 
+# Prompt — DropVault Step 5: Mock Payment Provider (`apps/payments-mock`)
+
+> Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the planning conversation.
+
+---
+
+You are implementing **step 5 (mock payment provider)** of **DropVault** in `/Users/admin/Projects/DropVault`. Steps 1–4 (workspace skeleton, Docker stack, schema/seed, API core, inventory reservations, idempotent checkout, sweeper/`sweepNow()`, HMAC webhook handler, auto-refund worker, viewer-shaped orders/receipts/gift claim, admin orders/reconcile, and `/__test/*` controls) are already committed on `main` (`07163c5`). Read `AGENTS.md` first and follow every rule in it.
+
+Your job in this step is to turn `apps/payments-mock` from a `/health`-only skeleton into a complete, deterministic mock payment provider that pairs with `apps/api` and directly powers Step 6's proof tests and Step 7's browser checkout flow:
+1. Add `@dropvault/shared` workspace dependency to `apps/payments-mock` and add simulation/delivery DTOs to `packages/shared/src/index.ts`.
+2. Implement checkout pay-URL signature verification and webhook HMAC-SHA256 signing matching `apps/api/src/payments/signing.ts` byte-for-byte.
+3. Implement in-memory bounded delivery log & idempotent refund store.
+4. Implement `POST /refunds` (protected by `x-api-key`, idempotent by `idempotency-key` header) matching `apps/api/src/jobs/refunds.ts` (`HttpRefundProviderClient`).
+5. Implement `POST /simulate` (protected by `x-api-key`, `mode: 'sync' | 'async'`, sequential + `parallelGroup` concurrent deliveries, custom `eventId`, `delayMs`, `tamperSignature`, `x-request-id` propagation).
+6. Implement `GET /deliveries/:paymentId` (protected by `x-api-key`) for inspecting recorded deliveries.
+7. Implement the interactive mock pay page (`GET /pay` + `POST /pay/action`) supporting **succeed**, **fail**, **slow** (immediate redirect + delayed webhook so the order page visibly waits for the webhook), **chaos** (parallel exact duplicate + 3rd duplicate + late fail + tampered signature), individual manual webhook triggers, and an on-page **Delivery Log** table.
+8. Add `PROVIDER_API_KEY` to the `proof-tests` service in `compose.yaml` so Step 6 proof tests can authenticate to `POST /simulate`.
+9. Add hermetic unit/route tests in `apps/payments-mock/test/` and verify the full `api ↔ payments-mock` live round-trip (checkout → webhook confirm + late payment → auto-refund) on the running `docker compose` stack.
+
+No proof tests (`tests/proof/01..04`) or verify skills (Step 6), and no `apps/web` UI changes (Steps 7–8) in this step.
+
+---
+
+## 0. Ground rules for this task
+
+- **Minimal, scoped diff.** Touch only `packages/shared`, `apps/payments-mock`, `compose.yaml` (1 env line on `proof-tests`), and `AI_LOG.md`. Do not modify `apps/api` or `apps/web`.
+- **Exact cryptographic & payload parity with `apps/api`:**
+  - Read `apps/api/src/payments/signing.ts`, `apps/api/src/routes/webhooks.ts`, and `apps/api/src/jobs/refunds.ts` before writing code so every header, canonical string, and JSON field matches verbatim.
+  - Checkout pay URL canonical string: `buildCheckoutPayUrlCanonical({ paymentId, orderId, amountCents, expiresAt, returnUrl })` from `@dropvault/shared`, signed with `WEBHOOK_SECRET` (HMAC-SHA256 hex).
+  - Webhook signature header: `X-Signature: t=<unixSec>,v1=<hmacHex>` where `v1 = HMAC-SHA256(WEBHOOK_SECRET, buildWebhookSignaturePayload(timestampSec, rawBody))` using real wall-clock `Math.floor(Date.now() / 1000)`.
+- **Security & hygiene:**
+  - Verify `x-api-key` with SHA-256 + `timingSafeEqual` (constant-time, no length oracle).
+  - Verify `sig` on BOTH `GET /pay` and `POST /pay/action` with `timingSafeEqual` before rendering or acting — never redirect to an unsigned `returnUrl` (prevents open redirects), and validate `returnUrl` protocol is `http:` or `https:`.
+  - HTML-escape every interpolated value on `/pay` (zero XSS).
+  - Add `'req.headers["x-api-key"]'` to pino `redact` in `apps/payments-mock/src/http/server.ts`. Never log `WEBHOOK_SECRET` or `PROVIDER_API_KEY`.
+  - Set `Cache-Control: no-store` on all responses.
+- **No leaked timers:** Track every pending `setTimeout` (`slow` / `async` simulate) and clear them in `app.addHook('onClose', ...)` so `app.close()` exits immediately.
+- **Verify before claiming.** Run every command in §8 and report actual output.
+- **Stop when stuck.** If the same failure occurs twice or a contract conflicts with `apps/api`, stop and report.
+- **Real commit history.** Make small conventional commits as listed in §9. Do not squash, do not push.
+
+---
+
+## 1. Shared schemas (`packages/shared/src/index.ts`) & package wiring
+
+Keep `@dropvault/shared` 100% browser-safe (no `node:*` imports). Add:
+
+```ts
+export const SimulateWebhookStep = z.object({
+  type: WebhookEventTypeSchema,
+  eventId: z.string().trim().min(1).max(128).optional(),
+  delayMs: z.number().int().min(0).max(30_000).default(0),
+  tamperSignature: z.boolean().default(false),
+  parallelGroup: z.string().trim().min(1).max(64).optional(),
+});
+
+export type SimulateWebhookStep = z.infer<typeof SimulateWebhookStep>;
+
+export const SimulatePaymentRequest = z.object({
+  paymentId: z.string().uuid(),
+  amountCents: z.number().int().positive().max(PG_INT4_MAX),
+  mode: z.enum(['sync', 'async']).default('sync'),
+  script: z.array(SimulateWebhookStep).min(1).max(20),
+});
+
+export type SimulatePaymentRequest = z.infer<typeof SimulatePaymentRequest>;
+
+export const MockDeliveryRecordDto = z.object({
+  id: z.string().uuid(),
+  paymentId: z.string().uuid(),
+  eventId: z.string(),
+  type: WebhookEventTypeSchema,
+  tampered: z.boolean(),
+  requestId: z.string(),
+  sentAt: z.string().datetime(),
+  durationMs: z.number().int().nonnegative(),
+  httpStatus: z.number().int().nullable(),
+  apiResult: z.string().nullable(),
+  error: z.string().nullable(),
+});
+
+export type MockDeliveryRecordDto = z.infer<typeof MockDeliveryRecordDto>;
+
+export const SimulatePaymentSyncResponse = z.object({
+  paymentId: z.string().uuid(),
+  mode: z.literal('sync'),
+  deliveries: z.array(MockDeliveryRecordDto),
+});
+
+export type SimulatePaymentSyncResponse = z.infer<typeof SimulatePaymentSyncResponse>;
+
+export const SimulatePaymentAsyncResponse = z.object({
+  paymentId: z.string().uuid(),
+  mode: z.literal('async'),
+  scheduledCount: z.number().int().positive(),
+});
+
+export type SimulatePaymentAsyncResponse = z.infer<typeof SimulatePaymentAsyncResponse>;
+
+export const MockDeliveriesResponse = z.object({
+  paymentId: z.string().uuid(),
+  deliveries: z.array(MockDeliveryRecordDto),
+});
+
+export type MockDeliveriesResponse = z.infer<typeof MockDeliveriesResponse>;
+```
+
+Add `@dropvault/shared` as a workspace dependency of `@dropvault/payments-mock`:
+- `pnpm --filter @dropvault/payments-mock add @dropvault/shared@workspace:*` (ensure `pnpm-lock.yaml` updates cleanly and `pnpm -r build` succeeds).
+
+---
+
+## 2. Signing & Auth Helpers (`apps/payments-mock/src/signing.ts`)
+
+1. **`verifyCheckoutPayParams(secret: string, params: { paymentId: string; orderId: string; amountCents: number; expiresAt: string; returnUrl: string; sig: string }): boolean`**
+   - Validate `sig` matches `/^[0-9a-f]{64}$/i`.
+   - Validate `returnUrl` parses via `new URL(params.returnUrl)` and `url.protocol === 'http:' || url.protocol === 'https:'`.
+   - Compute `expected = createHmac('sha256', secret).update(buildCheckoutPayUrlCanonical(params), 'utf8').digest()`.
+   - Decode `provided = Buffer.from(params.sig, 'hex')`.
+   - Return `expected.length === provided.length && timingSafeEqual(expected, provided)`.
+
+2. **`signWebhookHeader(secret: string, rawBody: string, timestampSec: number, options?: { tamper?: boolean }): string`**
+   - Compute `v1 = createHmac('sha256', secret).update(buildWebhookSignaturePayload(timestampSec, rawBody), 'utf8').digest('hex')`.
+   - If `options?.tamper`: flip the first hex character (`v1[0] === '0' ? '1' : '0'`) + `v1.slice(1)` so the header keeps valid `t=...,v1=<64-hex>` syntax while failing HMAC verification (`401`) on `apps/api`.
+   - Return `t=${timestampSec},v1=${finalV1}`.
+
+3. **`verifyApiKey(provided: string | undefined, expected: string): boolean`**
+   - If `!provided`, return `false`.
+   - Compare `createHash('sha256').update(provided, 'utf8').digest()` vs `createHash('sha256').update(expected, 'utf8').digest()` with `timingSafeEqual`.
+
+---
+
+## 3. Webhook Dispatcher & In-Memory Store (`apps/payments-mock/src/state.ts` & `apps/payments-mock/src/dispatcher.ts`)
+
+### 3.1 `MockStore` (`apps/payments-mock/src/state.ts`)
+- **Deliveries:** bounded in-memory log (e.g., max `2000` total entries, oldest evicted when full) indexed/queryable by `paymentId` in chronological insertion order (`getDeliveries(paymentId)`).
+- **Refunds:** in-memory `Map<string, { idempotencyKey: string; paymentId: string; amountCents: number; refundRef: string; createdAt: string }>` keyed by `idempotencyKey` (bounded at e.g. `10_000` entries; oldest evicted if exceeded).
+  - `createOrGetRefund({ idempotencyKey, paymentId, amountCents })`:
+    - If `idempotencyKey` exists:
+      - If `existing.paymentId === paymentId && existing.amountCents === amountCents`: return `{ status: 'replay', refundRef: existing.refundRef }`.
+      - Else: return `{ status: 'conflict' }`.
+    - Otherwise: generate `refundRef = 'rfnd_' + randomBytes(12).toString('base64url')`, insert, return `{ status: 'created', refundRef }`.
+
+### 3.2 `WebhookDispatcher` (`apps/payments-mock/src/dispatcher.ts`)
+- Constructor accepts `{ config, store, logger, fetchFn = fetch, nowMs = () => Date.now() }` (injectable `fetchFn` and `nowMs` keep tests fast and hermetic).
+- Tracks active async timers (`Set<NodeJS.Timeout>`) and in-flight async tasks (`Set<Promise<void>>`) so `close()` clears pending timers and awaits cleanly without hanging process exit.
+- `groupSteps(script: SimulateWebhookStep[])`:
+  - Consecutive steps with the same non-undefined `parallelGroup` are grouped into one batch (executed concurrently via `Promise.all`).
+  - All other steps form single-item batches executed sequentially in array order.
+- `deliverStep({ paymentId, amountCents, step, requestId })`:
+  - If `step.delayMs > 0`, sleep with a cancellable timer registered in `activeTimers` (if `close()` runs during sleep, abort cleanly without sending).
+  - `eventId = step.eventId ?? 'evt_' + randomUUID()`.
+  - `payload: PaymentWebhookPayload = { eventId, type: step.type, paymentId, amountCents }`.
+  - `rawBody = JSON.stringify(payload)`.
+  - `sigHeader = signWebhookHeader(config.WEBHOOK_SECRET, rawBody, Math.floor(nowMs() / 1000), { tamper: step.tamperSignature })`.
+  - `POST ${config.API_INTERNAL_URL.replace(/\/$/, '')}/api/webhooks/payments` with:
+    - `content-type: application/json`
+    - `x-signature: ${sigHeader}`
+    - `x-request-id: ${requestId}`
+    - `signal: AbortSignal.timeout(10_000)`
+  - Capture `httpStatus`, `durationMs`, and parse `apiResult` from JSON response (`body.result` on 2xx or `body.code` on error; fallback `null` if non-JSON), or `error` string on network/timeout failure.
+  - Record `MockDeliveryRecordDto` in `store`, log `{ event: 'provider.webhook_delivered', paymentId, eventId, type: step.type, tampered: step.tamperSignature, httpStatus, apiResult, durationMs, requestId }`, and return the record.
+- `runScriptSync({ paymentId, amountCents, script, requestId }): Promise<MockDeliveryRecordDto[]>`:
+  - Runs each grouped batch in order (`Promise.all` inside parallel batches), flattens and returns all `MockDeliveryRecordDto` entries.
+- `runScriptAsync({ paymentId, amountCents, script, requestId }): void`:
+  - Starts `runScriptSync(...)` in the background, tracks it in `inFlightAsync`, catches & logs any unexpected error so it never becomes an unhandled rejection.
+
+---
+
+## 4. API Routes (`apps/payments-mock/src/routes/api.ts`)
+
+All JSON routes below return `{ code, message, requestId }` (`ErrorBody`) on error and enforce `x-api-key` via a shared `requireApiKey` preHandler (`401 UNAUTHORIZED` on missing/invalid key).
+
+1. **`POST /refunds`** (`preHandler: requireApiKey`)
+   - Require `idempotency-key` header (non-empty trimmed string, `1..128` chars; missing/invalid → `400 VALIDATION_FAILED`).
+   - Parse body with `ProviderRefundRequest` (`{ paymentId, amountCents }`).
+   - Call `store.createOrGetRefund({ idempotencyKey, paymentId: body.paymentId, amountCents: body.amountCents })`:
+     - `'conflict'` → `409 CONFLICT` (`'Idempotency-Key already used for a different refund'`).
+     - `'created'` → log `{ event: 'provider.refund_created', paymentId: body.paymentId, amountCents: body.amountCents, refundRef }`, return `201` `{ refundRef, status: 'refunded' }` (`ProviderRefundResponse`).
+     - `'replay'` → return `200` `{ refundRef, status: 'refunded' }` (`ProviderRefundResponse`).
+
+2. **`POST /simulate`** (`preHandler: requireApiKey`)
+   - Parse body with `SimulatePaymentRequest`.
+   - Use `req.id` (which is already validated as UUID via `genReqId`) as the propagated `x-request-id`.
+   - If `body.mode === 'sync'`:
+     - `const deliveries = await dispatcher.runScriptSync({ paymentId: body.paymentId, amountCents: body.amountCents, script: body.script, requestId: req.id })`.
+     - Return `200` `SimulatePaymentSyncResponse`.
+   - If `body.mode === 'async'`:
+     - `dispatcher.runScriptAsync({ ... })`.
+     - Return `202` `SimulatePaymentAsyncResponse` (`{ paymentId: body.paymentId, mode: 'async', scheduledCount: body.script.length }`).
+
+3. **`GET /deliveries/:paymentId`** (`preHandler: requireApiKey`)
+   - Validate `:paymentId` as UUID (`400 VALIDATION_FAILED` if invalid).
+   - Return `200` `MockDeliveriesResponse` (`{ paymentId, deliveries: store.getDeliveries(paymentId) }`).
+
+---
+
+## 5. Interactive Pay Page (`apps/payments-mock/src/routes/pay.ts`)
+
+Register a scoped `application/x-www-form-urlencoded` content-type parser (pure Node `new URLSearchParams(body)` → `Object.fromEntries(...)`, zero new npm packages).
+
+### 5.1 Query / Form validation schema
+```ts
+const PayParamsSchema = z.object({
+  paymentId: z.string().uuid(),
+  orderId: z.string().uuid(),
+  amountCents: z.coerce.number().int().positive().max(2_147_483_647),
+  expiresAt: z.string().datetime({ offset: true }),
+  returnUrl: z.string().url(),
+  requestId: z.string().uuid().optional(),
+  sig: z.string().min(64).max(64),
+});
+```
+Helper verifies `PayParamsSchema` AND `verifyCheckoutPayParams(config.WEBHOOK_SECRET, params)`. If invalid, return `400` with `Content-Type: text/html; charset=utf-8` showing a clear "Invalid or tampered payment link" error page (do NOT include `returnUrl` as a link when signature fails!).
+
+### 5.2 `GET /pay`
+Render clean, self-contained HTML (`Content-Type: text/html; charset=utf-8`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`) with:
+- Header: **DropVault Mock Payment Provider** (clearly marked as test/mock provider).
+- Summary card: formatted USD amount (`$${(amountCents / 100).toFixed(2)}`), `paymentId`, `orderId`, reservation `expiresAt`.
+- Primary checkout actions (HTML `<form method="post" action="/pay/action">` with signed hidden inputs):
+  - **Succeed & Return** (`action=succeed`): delivers `payment.succeeded` synchronously, then redirects to `returnUrl`.
+  - **Fail & Return** (`action=fail`): delivers `payment.failed` synchronously, then redirects to `returnUrl`.
+  - **Slow Succeed (3s delay) & Return** (`action=slow`): redirects to `returnUrl` immediately, delivers `payment.succeeded` after `3000`ms (lets the player/reviewer watch DropVault's order page wait for the webhook!).
+  - **Chaos Script (Stay Here)** (`action=chaos`): delivers `payment.succeeded` ×2 in parallel (same `eventId`), then `payment.succeeded` (same `eventId`), then late `payment.failed`, plus a tampered-signature `payment.succeeded`; stays on `/pay` (PRG `303` redirect back to `/pay?<signed query>`) so all 5 results appear in the Delivery Log below!
+- Secondary "Manual Webhook Triggers (Stay Here)" buttons for live demo/review flexibility:
+  - **Send Succeeded** (`action=stay_succeed`)
+  - **Send Failed** (`action=stay_fail`)
+  - **Send Tampered** (`action=stay_tampered`)
+- **Return to DropVault without paying** link (`<a href="...">`) pointing to verified `returnUrl` (proves returning without a webhook never confirms an order).
+- **Webhook Delivery Log** table for this `paymentId` (`store.getDeliveries(paymentId)`): columns `#`, `Time`, `Event ID`, `Type`, `Tampered`, `HTTP`, `API Result`, `Duration`, `Request ID`. All values passed through `escapeHtml()`.
+
+### 5.3 `POST /pay/action`
+- Parse form body with `PayParamsSchema.extend({ action: z.enum(['succeed', 'fail', 'slow', 'chaos', 'stay_succeed', 'stay_fail', 'stay_tampered']), slowDelayMs: z.coerce.number().int().min(100).max(15_000).optional() })`.
+- Verify `verifyCheckoutPayParams(...)`; on failure return `400` HTML error page.
+- Resolve `requestId`: use validated `params.requestId ?? req.id`.
+- Build `selfPayUrl` (reconstructed `/pay?...` with the same signed query params) for PRG stay-on-page redirects.
+- Execute action:
+  - `succeed`: `await dispatcher.runScriptSync({ ..., script: [{ type: 'payment.succeeded', delayMs: 0, tamperSignature: false }] })` → `reply.redirect(params.returnUrl, 303)`.
+  - `fail`: `await dispatcher.runScriptSync({ ..., script: [{ type: 'payment.failed', delayMs: 0, tamperSignature: false }] })` → `reply.redirect(params.returnUrl, 303)`.
+  - `slow`: `dispatcher.runScriptAsync({ ..., script: [{ type: 'payment.succeeded', delayMs: params.slowDelayMs ?? 3000, tamperSignature: false }] })` → `reply.redirect(params.returnUrl, 303)` **immediately** (before the webhook fires!).
+  - `chaos`:
+    ```ts
+    const dupEventId = `evt_chaos_${randomUUID()}`;
+    await dispatcher.runScriptSync({
+      paymentId: params.paymentId,
+      amountCents: params.amountCents,
+      requestId,
+      script: [
+        { type: WebhookEventType.PAYMENT_SUCCEEDED, eventId: dupEventId, delayMs: 0, tamperSignature: false, parallelGroup: 'dup' },
+        { type: WebhookEventType.PAYMENT_SUCCEEDED, eventId: dupEventId, delayMs: 0, tamperSignature: false, parallelGroup: 'dup' },
+        { type: WebhookEventType.PAYMENT_SUCCEEDED, eventId: dupEventId, delayMs: 0, tamperSignature: false },
+        { type: WebhookEventType.PAYMENT_FAILED, delayMs: 0, tamperSignature: false },
+        { type: WebhookEventType.PAYMENT_SUCCEEDED, delayMs: 0, tamperSignature: true },
+      ],
+    });
+    ```
+    → `reply.redirect(selfPayUrl, 303)`.
+  - `stay_succeed` / `stay_fail` / `stay_tampered`: run the single corresponding delivery synchronously → `reply.redirect(selfPayUrl, 303)`.
+
+---
+
+## 6. Server Wiring & Compose Update
+
+### 6.1 `apps/payments-mock/src/http/server.ts`
+- Add `'req.headers["x-api-key"]'` to pino `redact`.
+- Set `Cache-Control: no-store` in `onSend` hook.
+- Add typed error handler (`AppError`, `ZodError`, Fastify 4xx parse errors → `ErrorBody`, fallback `500 INTERNAL` without leaking stack/secrets) and `404 NOT_FOUND` handler.
+- Allow optional `fetchFn` and `nowMs` in `buildServer(config, options)` for clean hermetic tests.
+- Register `api` routes (`/refunds`, `/simulate`, `/deliveries/:paymentId`) and `pay` routes (`/pay`, `/pay/action`).
+- Register `app.addHook('onClose', async () => { await dispatcher.close(); })`.
+
+### 6.2 `compose.yaml`
+- Under `services.proof-tests.environment`, add:
+  ```yaml
+  PROVIDER_API_KEY: ${PROVIDER_API_KEY:?run ./scripts/bootstrap.sh}
+  ```
+  (No other `compose.yaml` changes needed.)
+
+---
+
+## 7. Tests to add (`apps/payments-mock/test/`)
+
+Follow the existing `node:test` + `node:assert/strict` convention used by `apps/payments-mock/test/config.test.ts` and `health.test.ts`.
+
+1. **`signing.test.ts`**:
+   - Checkout pay-URL signature verifies valid params and rejects tampering of each field (`paymentId`, `orderId`, `amountCents`, `expiresAt`, `returnUrl`, `sig`, wrong secret) and rejects `javascript:` / non-http(s) `returnUrl`.
+   - `signWebhookHeader` produces exact `t=<unix>,v1=<64-hex>` matching HMAC-SHA256 over `${t}.${rawBody}`; `tamper: true` preserves 64-hex format and produces a different digest.
+   - `verifyApiKey` accepts exact match and rejects empty, shorter, longer, and mismatched keys.
+
+2. **`refunds.test.ts`**:
+   - Missing or wrong `x-api-key` → `401 UNAUTHORIZED` (`ErrorBody`).
+   - Missing `idempotency-key` → `400 VALIDATION_FAILED`.
+   - Invalid body (`paymentId` not UUID, `amountCents <= 0`) → `400 VALIDATION_FAILED`.
+   - First valid `POST /refunds` → `201` with `ProviderRefundResponse` (`refundRef` starting with `rfnd_`, `status: 'refunded'`).
+   - Repeat with same `idempotency-key` and same payload → `200` with **identical** `refundRef`.
+   - Repeat with same `idempotency-key` and different `paymentId` or `amountCents` → `409 CONFLICT`.
+   - Pino log redaction check (via `loggerStream`): `x-api-key` value never appears in logs.
+
+3. **`simulate.test.ts`** (using injectable `fetchFn`):
+   - Missing or wrong `x-api-key` → `401 UNAUTHORIZED`.
+   - `mode: 'sync'` executes steps in order, awaits all HTTP responses before returning `200`, sends valid `x-signature` (verifiable with `WEBHOOK_SECRET`), propagates `x-request-id`, and records entries in `GET /deliveries/:paymentId`.
+   - `parallelGroup` fires grouped deliveries concurrently (verify with a deferred gate inside `fetchFn` that both requests are in-flight simultaneously before resolving!) with identical `eventId`, then executes subsequent sequential steps only after the parallel batch completes.
+   - `tamperSignature: true` sends an invalid `v1` signature and records the `401` response in `deliveries`.
+   - Network failure / non-2xx from `fetchFn` is captured cleanly in `MockDeliveryRecordDto` (`error` / `httpStatus`) without crashing `/simulate`.
+   - `mode: 'async'` returns `202` immediately before delayed step runs, and `app.close()` cancels pending timers cleanly with no hanging handles.
+
+4. **`pay-page.test.ts`** (using injectable `fetchFn`):
+   - `GET /pay` with valid signed params → `200`, `text/html`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, shows formatted amount, all action buttons (`succeed`, `fail`, `slow`, `chaos`), and Delivery Log section.
+   - `GET /pay` with tampered `sig` or tampered `amountCents` or tampered `returnUrl` → `400` error HTML (does not render untrusted `returnUrl`).
+   - `POST /pay/action` with invalid `sig` → `400` and zero webhook calls.
+   - `POST /pay/action` `action=succeed` → sends signed `payment.succeeded`, returns `303` with `Location: <returnUrl>`.
+   - `POST /pay/action` `action=fail` → sends signed `payment.failed`, returns `303` with `Location: <returnUrl>`.
+   - `POST /pay/action` `action=slow` (with `slowDelayMs=100`) → returns `303` **immediately** before `fetchFn` is called, then webhook fires after ~100ms (verify delivery recorded!).
+   - `POST /pay/action` `action=chaos` → fires all 5 deliveries (including parallel duplicate + late fail + tampered), returns `303` back to `/pay?...`, and a subsequent `GET /pay?...` displays all 5 entries in the HTML Delivery Log table.
+
+---
+
+## 8. Verification (run all of it, report actual output)
+
+```bash
+# Static checks & unit/integration tests
+pnpm typecheck
+pnpm format:check
+pnpm build
+pnpm --filter @dropvault/payments-mock test
+
+# Rebuild & start full compose stack
+docker compose up --build -d --wait
+
+# 1. Verify payments-mock health + auth guard on /refunds and /simulate
+curl -fsS http://localhost:4000/health
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'content-type: application/json' \
+  -d '{}' http://localhost:4000/refunds                                          # 401
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'content-type: application/json' \
+  -d '{}' http://localhost:4000/simulate                                         # 401
+
+# 2. Live end-to-end smoke: reserve -> checkout -> GET /pay -> POST /simulate (sync) -> order confirmed!
+# Also verify late payment -> API auto-refund worker calls payments-mock POST /refunds -> payment becomes 'refunded' with refund_ref!
+# (Run a quick curl or one-off node script against http://localhost:8080 and http://localhost:4000 using .env secrets, then reset clock to 0 if advanced and verify GET /api/health has clockOffsetMs: 0!)
+
+# 3. Run existing proof smoke test + full test suite
+docker compose --profile test run --rm proof-tests
+set -a && source .env && set +a && pnpm test
+
+# Hygiene
+git status --porcelain
+docker compose down
+```
+
+**Acceptance criteria:**
+- Every command above passes with zero errors and zero skipped tests.
+- Live end-to-end checkout → `payments-mock` `/pay` (200 HTML) → `/simulate` (`payment.succeeded`) confirms the order in Postgres.
+- Live end-to-end late payment triggers `apps/api`'s background `RefundWorker` to call `http://payments-mock:4000/refunds` and transition the payment to `refunded` with a real `rfnd_...` `refund_ref`.
+- `GET /api/health` shows `clockOffsetMs: 0` at the end.
+- `pnpm typecheck && pnpm test && pnpm format:check` all pass cleanly.
+- No files outside Step 5 scope (`apps/api`, `apps/web`) were modified.
+- Preserve existing entries in `AI_LOG.md` and append this Step 5 prompt verbatim at the end.
+
+---
+
+## 9. Commits (in this order, conventional messages, no squash, no push)
+
+1. `feat(shared): add mock payment simulation and delivery DTO schemas`
+2. `feat(payments-mock): add @dropvault/shared dep, signing helpers, store and webhook dispatcher`
+3. `feat(payments-mock): add authenticated /refunds, /simulate and /deliveries endpoints`
+4. `feat(payments-mock): add signed interactive /pay page with succeed/fail/slow/chaos and delivery log`
+5. `chore(compose): pass PROVIDER_API_KEY to proof-tests service`
+6. `test(payments-mock): add unit and route tests for signing, refunds, simulate and pay page`
+7. `docs: append step 5 prompt to AI_LOG.md`
+
+---
+
+## 10. Explicitly out of scope (do not implement)
+
+Proof tests `01`–`04`, custom Vitest proof reporter, `scripts/verify.sh`, `.agents/skills/verify-dropvault/SKILL.md` / `.claude/skills/verify-dropvault/SKILL.md` (Step 6), React web UI & back-office pages (`apps/web` — Steps 7–8), `DECISIONS.md` (Step 9).
+
+---
+
+## 11. Final report format
+
+1. **Files created / modified**, grouped by area.
+2. **Commands run**, each with pass/fail and relevant output (including the live `api ↔ payments-mock` confirm and auto-refund outputs).
+3. **Deviations** from this prompt, each with the reason.
+4. **Open issues / risks** for Step 6 (proof tests & verify skill).
+
+
+When you finish implementation, validate it with using /test-audit 
+````
