@@ -135,6 +135,8 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
       const parsed = GamesResponse.parse(res.json());
       expect(parsed.games).toHaveLength(3);
       expect(parsed.categories).toHaveLength(4);
+      expect(executedSql).toHaveLength(1);
+      expect(executedSql[0]).toMatch(/FROM games/i);
       expect(executedSql.some((sql) => /\bsessions\b/i.test(sql))).toBe(false);
     } finally {
       await app.close();
@@ -497,7 +499,7 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
       ).rows[0]!;
       const numberedRow = (
         await pool.query<{ id: string }>(
-          "SELECT id FROM offers WHERE stock_type = 'numbered' AND available_count >= 2 ORDER BY id ASC LIMIT 1",
+          "SELECT id FROM offers WHERE stock_type = 'numbered' AND available_count >= 2 AND per_player_limit >= 3 ORDER BY id ASC LIMIT 1",
         )
       ).rows[0]!;
 
@@ -594,8 +596,9 @@ describe.skipIf(!databaseUrl)('Catalog & games integration', () => {
         expect(p1Detail.myUsage).toEqual({
           held: 1,
           purchased: 1,
-          remainingLimit: Math.max(0, p1Detail.offer.perPlayerLimit - 2),
+          remainingLimit: p1Detail.offer.perPlayerLimit - 2,
         });
+        expect(p1Detail.myUsage!.remainingLimit).toBeGreaterThan(0);
         expect(p1DetailRes.body).not.toContain(reservedOrderId);
         expect(p1DetailRes.body).not.toContain(soldOrderId);
         expect(p1DetailRes.body).not.toContain(receiptId);
