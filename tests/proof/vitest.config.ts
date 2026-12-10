@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { BaseSequencer, defineConfig, type TestSpecification } from 'vitest/config';
+import { defineConfig } from 'vitest/config';
+import { BaseSequencer, type TestSpecification } from 'vitest/node';
 
 if (!process.env.TEST_CONTROL_TOKEN) {
   const rootEnv = path.resolve(import.meta.dirname, '../../.env');

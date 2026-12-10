@@ -67,10 +67,10 @@ export async function runMigrations(
       await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
       try {
         await client.query(sql);
-        await client.query(
-          'INSERT INTO schema_migrations (version, checksum) VALUES ($1, $2)',
-          [file, checksum],
-        );
+        await client.query('INSERT INTO schema_migrations (version, checksum) VALUES ($1, $2)', [
+          file,
+          checksum,
+        ]);
         await client.query('COMMIT');
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
@@ -83,7 +83,9 @@ export async function runMigrations(
 
     return applied;
   } finally {
-    await client.query('SELECT pg_advisory_unlock($1::bigint)', [MIGRATION_LOCK_KEY]).catch(() => {});
+    await client
+      .query('SELECT pg_advisory_unlock($1::bigint)', [MIGRATION_LOCK_KEY])
+      .catch(() => {});
     client.release();
   }
 }

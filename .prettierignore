@@ -2,3 +2,5 @@ node_modules
 dist
 coverage
 pnpm-lock.yaml
+AI_LOG.md
+dropvault_plan.md
