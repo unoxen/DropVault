@@ -668,6 +668,64 @@ export const ProviderRefundResponse = z.object({
 
 export type ProviderRefundResponse = z.infer<typeof ProviderRefundResponse>;
 
+export const SimulateWebhookStep = z.object({
+  type: WebhookEventTypeSchema,
+  eventId: z.string().trim().min(1).max(128).optional(),
+  delayMs: z.number().int().min(0).max(30_000).default(0),
+  tamperSignature: z.boolean().default(false),
+  parallelGroup: z.string().trim().min(1).max(64).optional(),
+});
+
+export type SimulateWebhookStep = z.infer<typeof SimulateWebhookStep>;
+
+export const SimulatePaymentRequest = z.object({
+  paymentId: z.string().uuid(),
+  amountCents: z.number().int().positive().max(PG_INT4_MAX),
+  mode: z.enum(['sync', 'async']).default('sync'),
+  script: z.array(SimulateWebhookStep).min(1).max(20),
+});
+
+export type SimulatePaymentRequest = z.infer<typeof SimulatePaymentRequest>;
+
+export const MockDeliveryRecordDto = z.object({
+  id: z.string().uuid(),
+  paymentId: z.string().uuid(),
+  eventId: z.string(),
+  type: WebhookEventTypeSchema,
+  tampered: z.boolean(),
+  requestId: z.string(),
+  sentAt: z.string().datetime(),
+  durationMs: z.number().int().nonnegative(),
+  httpStatus: z.number().int().nullable(),
+  apiResult: z.string().nullable(),
+  error: z.string().nullable(),
+});
+
+export type MockDeliveryRecordDto = z.infer<typeof MockDeliveryRecordDto>;
+
+export const SimulatePaymentSyncResponse = z.object({
+  paymentId: z.string().uuid(),
+  mode: z.literal('sync'),
+  deliveries: z.array(MockDeliveryRecordDto),
+});
+
+export type SimulatePaymentSyncResponse = z.infer<typeof SimulatePaymentSyncResponse>;
+
+export const SimulatePaymentAsyncResponse = z.object({
+  paymentId: z.string().uuid(),
+  mode: z.literal('async'),
+  scheduledCount: z.number().int().positive(),
+});
+
+export type SimulatePaymentAsyncResponse = z.infer<typeof SimulatePaymentAsyncResponse>;
+
+export const MockDeliveriesResponse = z.object({
+  paymentId: z.string().uuid(),
+  deliveries: z.array(MockDeliveryRecordDto),
+});
+
+export type MockDeliveriesResponse = z.infer<typeof MockDeliveriesResponse>;
+
 // --- Reconciliation, Admin Orders & Test Control DTOs ---
 
 export const OfferInvariantsResponse = z.object({
