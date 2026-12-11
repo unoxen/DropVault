@@ -428,4 +428,44 @@ describe('OfferDetailPage', () => {
     expect(qtyInput).toHaveValue('2');
     expect(screen.getByRole('button', { name: 'Reserve 2 units' })).toBeEnabled();
   });
+
+  it('shows inline session error with Retry instead of Sign in when /api/auth/me returns 503', async () => {
+    const user = userEvent.setup();
+    let meCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        meCalls += 1;
+        if (meCalls === 1) {
+          return makeJsonResponse(
+            503,
+            {
+              code: 'SERVER_BUSY',
+              message: 'Session check busy',
+              requestId: 'req-me-503',
+            },
+            'req-me-503',
+          );
+        }
+        return makeJsonResponse(200, { user: AUTH_USER });
+      }
+      if (url === `/api/offers/${OFFER_ID}`) {
+        return makeJsonResponse(200, makeOfferDetail());
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOfferPage();
+
+    expect(await screen.findByText('Unable to verify session')).toBeInTheDocument();
+    expect(screen.getByText('Session check busy')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Sign in to reserve' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(
+      await screen.findByRole('button', { name: /Select serial\(s\) to reserve/i }),
+    ).toBeInTheDocument();
+    expect(meCalls).toBe(2);
+  });
 });

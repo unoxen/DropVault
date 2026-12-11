@@ -1,6 +1,19 @@
-import { Category, CatalogSort, DropState, ErrorCode } from '@dropvault/shared';
+import {
+  Category,
+  CatalogSort,
+  DropState,
+  ErrorCode,
+  OrderStatus,
+  PayStatus,
+  StockType,
+} from '@dropvault/shared';
 import { describe, expect, it, vi } from 'vitest';
-import { ApiError, createApiClient, type FetchLike } from '../src/api/client.js';
+import {
+  ApiError,
+  createApiClient,
+  serializeAdminOrdersQuery,
+  type FetchLike,
+} from '../src/api/client.js';
 
 describe('ApiClient', () => {
   it('parses ErrorBody into ApiError with status, code, message, and requestId', async () => {
@@ -202,5 +215,129 @@ describe('ApiClient', () => {
       code: 'UNEXPECTED_ERROR',
       requestId: 'req-bad-schema',
     });
+  });
+
+  it('calls createAdminOffer with POST /api/admin/offers and cache: no-store', async () => {
+    const offerSummary = {
+      id: 'aaaa1111-1111-4111-8111-111111111111',
+      gameId: '11111111-1111-4111-8111-111111111111',
+      gameSlug: 'aether-rift',
+      gameName: 'Aether Rift',
+      title: 'Founder Crate',
+      description: 'Limited edition',
+      category: Category.BUNDLE,
+      priceCents: 2500,
+      stockType: StockType.NUMBERED,
+      totalStock: 10,
+      availableCount: 10,
+      reservedCount: 0,
+      soldCount: 0,
+      perPlayerLimit: 2,
+      opensAt: '2026-12-11T00:00:00.000Z',
+      endsAt: '2026-12-12T00:00:00.000Z',
+      dropState: DropState.LIVE,
+    };
+
+    const fetchSpy = vi.fn<FetchLike>(async () => {
+      return new Response(JSON.stringify(offerSummary), {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const client = createApiClient(fetchSpy);
+    const body = {
+      gameId: '11111111-1111-4111-8111-111111111111',
+      title: 'Founder Crate',
+      description: 'Limited edition',
+      category: Category.BUNDLE,
+      priceCents: 2500,
+      stockType: StockType.NUMBERED,
+      totalStock: 10,
+      perPlayerLimit: 2,
+      opensAt: '2026-12-11T00:00:00.000Z',
+      endsAt: '2026-12-12T00:00:00.000Z',
+    };
+
+    const res = await client.createAdminOffer(body);
+    expect(res).toEqual(offerSummary);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchSpy.mock.calls[0]!;
+    expect(url).toBe('/api/admin/offers');
+    expect(init?.method).toBe('POST');
+    expect(init?.cache).toBe('no-store');
+    expect(JSON.parse(String(init?.body))).toEqual(body);
+  });
+
+  it('calls getAdminOfferStock with encoded offerId and cache: no-store', async () => {
+    const stockPayload = {
+      offerId: 'aaaa1111-1111-4111-8111-111111111111',
+      stockType: StockType.NUMBERED,
+      total: 10,
+      available: 7,
+      reserved: 1,
+      sold: 2,
+      dropState: DropState.LIVE,
+      reconcile: { ok: true, diffs: [] },
+      serverTime: '2026-12-11T01:00:00.000Z',
+    };
+
+    const fetchSpy = vi.fn<FetchLike>(async () => {
+      return new Response(JSON.stringify(stockPayload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    const client = createApiClient(fetchSpy);
+    const res = await client.getAdminOfferStock('aaaa1111-1111-4111-8111-111111111111');
+    expect(res).toEqual(stockPayload);
+    const [url, init] = fetchSpy.mock.calls[0]!;
+    expect(url).toBe('/api/admin/offers/aaaa1111-1111-4111-8111-111111111111/stock');
+    expect(init?.method).toBe('GET');
+    expect(init?.cache).toBe('no-store');
+  });
+
+  it('serializes admin orders query params omitting empty values and calls GET /api/admin/orders', async () => {
+    expect(serializeAdminOrdersQuery({})).toBe('');
+    expect(
+      serializeAdminOrdersQuery({
+        offerId: '  ',
+        status: undefined,
+        paymentStatus: undefined,
+      }),
+    ).toBe('');
+
+    const fetchSpy = vi.fn<FetchLike>(async () => {
+      return new Response(
+        JSON.stringify({
+          items: [],
+          total: 0,
+          page: 2,
+          pageSize: 25,
+          serverTime: '2026-12-11T01:00:00.000Z',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+
+    const client = createApiClient(fetchSpy);
+    await client.getAdminOrders({
+      offerId: 'aaaa1111-1111-4111-8111-111111111111',
+      status: OrderStatus.CONFIRMED,
+      paymentStatus: PayStatus.SUCCEEDED,
+      page: 2,
+      pageSize: 25,
+    });
+
+    const [calledUrl, init] = fetchSpy.mock.calls[0]!;
+    const parsed = new URL(String(calledUrl), 'http://localhost:8080');
+    expect(parsed.pathname).toBe('/api/admin/orders');
+    expect(parsed.searchParams.get('offerId')).toBe('aaaa1111-1111-4111-8111-111111111111');
+    expect(parsed.searchParams.get('status')).toBe('confirmed');
+    expect(parsed.searchParams.get('paymentStatus')).toBe('succeeded');
+    expect(parsed.searchParams.get('page')).toBe('2');
+    expect(parsed.searchParams.get('pageSize')).toBe('25');
+    expect(init?.cache).toBe('no-store');
   });
 });

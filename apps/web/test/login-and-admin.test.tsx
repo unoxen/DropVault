@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AppProviders } from '../src/App.js';
-import { AdminPlaceholderPage } from '../src/pages/AdminPlaceholderPage.js';
+import { AdminLayout } from '../src/pages/admin/AdminLayout.js';
 import { isSafeNextPath, LoginPage } from '../src/pages/LoginPage.js';
 
 function makeJsonResponse(status: number, body: unknown, requestId = 'req-auth-1'): Response {
@@ -162,29 +162,38 @@ describe('LoginPage', () => {
   });
 });
 
-describe('AdminPlaceholderPage', () => {
+describe('AdminLayout', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  function renderAdmin(meResponse: Response) {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(meResponse);
+  function renderAdmin(
+    initialEntry = '/admin/stock',
+    fetchImpl?: (input: RequestInfo | URL) => Promise<Response>,
+  ) {
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(fetchImpl ?? (() => Promise.reject(new Error('No mock'))));
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
-    return render(
+    const rendered = render(
       <AppProviders queryClient={qc}>
-        <MemoryRouter initialEntries={['/admin']}>
+        <MemoryRouter initialEntries={[initialEntry]}>
           <Routes>
-            <Route path="/admin/*" element={<AdminPlaceholderPage />} />
+            <Route path="/admin" element={<AdminLayout />}>
+              <Route path="stock" element={<div data-testid="admin-outlet">Stock Outlet</div>} />
+              <Route path="orders" element={<div data-testid="admin-orders-outlet">Orders</div>} />
+            </Route>
             <Route path="/login" element={<PathProbe label="login-redirect" />} />
           </Routes>
         </MemoryRouter>
       </AppProviders>,
     );
+    return { ...rendered, fetchSpy: spy };
   }
 
-  it('redirects unauthenticated users to /login?next=%2Fadmin', async () => {
-    renderAdmin(
+  it('redirects unauthenticated users to /login preserving nested path and query', async () => {
+    const { fetchSpy } = renderAdmin('/admin/stock?offerId=123', async () =>
       makeJsonResponse(401, {
         code: 'UNAUTHORIZED',
         message: 'Authentication required',
@@ -193,27 +202,38 @@ describe('AdminPlaceholderPage', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByTestId('login-redirect')).toHaveTextContent('/login?next=%2Fadmin');
+      expect(screen.getByTestId('login-redirect')).toHaveTextContent(
+        '/login?next=%2Fadmin%2Fstock%3FofferId%3D123',
+      );
     });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0]![0])).toBe('/api/auth/me');
   });
 
-  it('blocks non-admin players with 403 message', async () => {
-    renderAdmin(
-      makeJsonResponse(200, {
-        user: {
-          id: '11111111-1111-4111-8111-111111111111',
-          username: 'player1',
-          displayName: 'Aria Vance',
-          role: 'player',
-        },
-      }),
-    );
+  it('blocks non-admin players with 403 message and triggers zero /api/admin/* requests', async () => {
+    const { fetchSpy } = renderAdmin('/admin/stock', async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        return makeJsonResponse(200, {
+          user: {
+            id: '11111111-1111-4111-8111-111111111111',
+            username: 'player1',
+            displayName: 'Aria Vance',
+            role: 'player',
+          },
+        });
+      }
+      throw new Error(`Forbidden route requested for player: ${url}`);
+    });
 
     expect(await screen.findByText('403 — Admin access required')).toBeInTheDocument();
+    expect(screen.queryByTestId('admin-outlet')).not.toBeInTheDocument();
+    const calledUrls = fetchSpy.mock.calls.map((c) => String(c[0]));
+    expect(calledUrls.some((u) => u.startsWith('/api/admin/'))).toBe(false);
   });
 
-  it('allows admin users to view the Back Office placeholder', async () => {
-    renderAdmin(
+  it('allows admin users to view Back Office navigation and nested outlet', async () => {
+    renderAdmin('/admin/stock', async () =>
       makeJsonResponse(200, {
         user: {
           id: '00000000-0000-4000-8000-000000000001',
@@ -225,14 +245,27 @@ describe('AdminPlaceholderPage', () => {
     );
 
     expect(await screen.findByText('Back Office')).toBeInTheDocument();
-    expect(screen.getByText(/Back office UI is implemented in Step 8/i)).toBeInTheDocument();
+    expect(screen.getByText(/Vault Operator/)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Live Stock' })).toHaveAttribute(
+      'href',
+      '/admin/stock',
+    );
+    expect(screen.getByRole('link', { name: 'Create Drop' })).toHaveAttribute(
+      'href',
+      '/admin/drops/new',
+    );
+    expect(screen.getByRole('link', { name: 'Orders & Webhooks' })).toHaveAttribute(
+      'href',
+      '/admin/orders',
+    );
+    expect(screen.getByTestId('admin-outlet')).toBeInTheDocument();
   });
 
   it('shows SessionErrorCard with Retry instead of redirecting to /login when /api/auth/me returns 503', async () => {
     const user = userEvent.setup();
     let meCalls = 0;
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    renderAdmin('/admin/stock', async (input) => {
       const url = typeof input === 'string' ? input : input.toString();
       if (url === '/api/auth/me') {
         meCalls += 1;
@@ -259,18 +292,6 @@ describe('AdminPlaceholderPage', () => {
       throw new Error(`Unexpected fetch URL: ${url}`);
     });
 
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <AppProviders queryClient={qc}>
-        <MemoryRouter initialEntries={['/admin']}>
-          <Routes>
-            <Route path="/admin/*" element={<AdminPlaceholderPage />} />
-            <Route path="/login" element={<PathProbe label="login-redirect" />} />
-          </Routes>
-        </MemoryRouter>
-      </AppProviders>,
-    );
-
     expect(await screen.findByText('Unable to verify session')).toBeInTheDocument();
     expect(screen.getByText('Database pool busy')).toBeInTheDocument();
     expect(screen.getByText('Request ID: req-admin-503')).toBeInTheDocument();
@@ -278,6 +299,7 @@ describe('AdminPlaceholderPage', () => {
 
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByText('Back Office')).toBeInTheDocument();
+    expect(screen.getByTestId('admin-outlet')).toBeInTheDocument();
     expect(meCalls).toBe(2);
   });
 });
