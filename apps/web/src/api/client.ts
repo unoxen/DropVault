@@ -1,4 +1,5 @@
 import {
+  AdminOrdersResponse,
   AuthResponse,
   CatalogResponse,
   CheckoutResponse,
@@ -8,11 +9,15 @@ import {
   HealthResponse,
   MyOrdersResponse,
   OfferDetailResponse,
+  OfferStockResponse,
+  OfferSummaryDto,
   OrderDetailResponse,
   ReceiptDto,
   ReserveOrderResponse,
+  type AdminOrdersQuery,
   type AuthUser,
   type CatalogQuery,
+  type CreateOfferRequest,
   type ErrorCode,
   type LoginRequest,
   type ReserveOfferRequest,
@@ -25,6 +30,7 @@ interface SchemaParser<T> {
 export type ApiErrorCode = ErrorCode | 'NETWORK_ERROR' | 'UNEXPECTED_ERROR';
 
 export type OfferCatalogParams = Partial<CatalogQuery>;
+export type AdminOrdersParams = Partial<AdminOrdersQuery>;
 
 export class ApiError extends Error {
   readonly status: number;
@@ -82,6 +88,27 @@ function serializeCatalogQuery(params: OfferCatalogParams): string {
   }
   if (params.sort !== undefined) {
     sp.set('sort', params.sort);
+  }
+  if (params.page !== undefined) {
+    sp.set('page', String(params.page));
+  }
+  if (params.pageSize !== undefined) {
+    sp.set('pageSize', String(params.pageSize));
+  }
+  const qs = sp.toString();
+  return qs ? `?${qs}` : '';
+}
+
+export function serializeAdminOrdersQuery(params: AdminOrdersParams): string {
+  const sp = new URLSearchParams();
+  if (params.offerId !== undefined && params.offerId.trim() !== '') {
+    sp.set('offerId', params.offerId.trim());
+  }
+  if (params.status !== undefined) {
+    sp.set('status', params.status);
+  }
+  if (params.paymentStatus !== undefined) {
+    sp.set('paymentStatus', params.paymentStatus);
   }
   if (params.page !== undefined) {
     sp.set('page', String(params.page));
@@ -279,6 +306,31 @@ export function createApiClient(
         '/api/gifts/claim',
         { method: 'POST', body: { token }, cache: 'no-store' },
         ClaimGiftResponse,
+      );
+    },
+
+    createAdminOffer(body: CreateOfferRequest): Promise<OfferSummaryDto> {
+      return request(
+        '/api/admin/offers',
+        { method: 'POST', body, cache: 'no-store' },
+        OfferSummaryDto,
+      );
+    },
+
+    getAdminOfferStock(offerId: string): Promise<OfferStockResponse> {
+      return request(
+        `/api/admin/offers/${encodeURIComponent(offerId)}/stock`,
+        { method: 'GET', cache: 'no-store' },
+        OfferStockResponse,
+      );
+    },
+
+    getAdminOrders(params: AdminOrdersParams = {}): Promise<AdminOrdersResponse> {
+      const qs = serializeAdminOrdersQuery(params);
+      return request(
+        `/api/admin/orders${qs}`,
+        { method: 'GET', cache: 'no-store' },
+        AdminOrdersResponse,
       );
     },
   };

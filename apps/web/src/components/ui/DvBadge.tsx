@@ -4,7 +4,9 @@ import type {
   GiftClaimStatus,
   OrderStatus,
   OrderViewerRole,
+  PayStatus,
   StockType,
+  WebhookEventResult,
 } from '@dropvault/shared';
 
 type DropBadgeProps = { kind: 'dropState'; value: DropState } & Omit<
@@ -28,6 +30,14 @@ type RoleBadgeProps = {
   value: OrderViewerRole;
   counterpartyLabel?: string;
 } & Omit<BadgeProps, 'children' | 'color'>;
+type PayBadgeProps = { kind: 'payStatus'; value: PayStatus } & Omit<
+  BadgeProps,
+  'children' | 'color'
+>;
+type WebhookResultBadgeProps = { kind: 'webhookResult'; value: WebhookEventResult } & Omit<
+  BadgeProps,
+  'children' | 'color'
+>;
 type CustomBadgeProps = {
   kind: 'custom';
   color?: BadgeProps['color'];
@@ -40,6 +50,8 @@ export type DvBadgeProps =
   | StockBadgeProps
   | GiftClaimBadgeProps
   | RoleBadgeProps
+  | PayBadgeProps
+  | WebhookResultBadgeProps
   | CustomBadgeProps;
 
 export function DvBadge(props: DvBadgeProps) {
@@ -109,6 +121,40 @@ export function DvBadge(props: DvBadgeProps) {
         : `Gift from ${counterpartyLabel ?? 'sender'}`;
     return (
       <Badge color={value === 'buyer' ? 'gold' : 'violet'} variant="light" size="sm" {...rest}>
+        {label}
+      </Badge>
+    );
+  }
+
+  if (props.kind === 'payStatus') {
+    const { kind: _, value, ...rest } = props;
+    const cfg: Record<PayStatus, { color: string; label: string }> = {
+      pending: { color: 'cyan', label: 'PENDING' },
+      succeeded: { color: 'teal', label: 'SUCCEEDED' },
+      failed: { color: 'red', label: 'FAILED' },
+      refund_pending: { color: 'orange', label: 'REFUND PENDING' },
+      refunded: { color: 'violet', label: 'REFUNDED' },
+    };
+    const { color, label } = cfg[value];
+    return (
+      <Badge color={color} variant="light" size="sm" {...rest}>
+        {label}
+      </Badge>
+    );
+  }
+
+  if (props.kind === 'webhookResult') {
+    const { kind: _, value, ...rest } = props;
+    const cfg: Record<WebhookEventResult, { color: string; label: string }> = {
+      applied: { color: 'teal', label: 'APPLIED' },
+      duplicate: { color: 'gray', label: 'DUPLICATE' },
+      ignored_stale: { color: 'yellow', label: 'IGNORED STALE' },
+      late_refund: { color: 'orange', label: 'LATE REFUND' },
+      unknown_payment: { color: 'red', label: 'UNKNOWN PAYMENT' },
+    };
+    const { color, label } = cfg[value];
+    return (
+      <Badge color={color} variant="light" size="sm" {...rest}>
         {label}
       </Badge>
     );

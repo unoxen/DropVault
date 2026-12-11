@@ -12,6 +12,8 @@ export interface DateTimeRangeFilterProps {
   value: DateTimeRangeValue;
   onChange: (next: DateTimeRangeValue) => void;
   label?: string;
+  dialogLabel?: string;
+  emptyLabel?: string;
 }
 
 type Endpoint = 'from' | 'to';
@@ -57,6 +59,8 @@ export function DateTimeRangeFilter({
   value,
   onChange,
   label = 'Opening time',
+  dialogLabel = 'Opening time range',
+  emptyLabel = 'Any opening time',
 }: DateTimeRangeFilterProps) {
   const [opened, setOpened] = useState(false);
   const [activeEndpoint, setActiveEndpoint] = useState<Endpoint>('from');
@@ -247,8 +251,8 @@ export function DateTimeRangeFilter({
     if (committedTo) {
       return `Until ${formatCompactLocal(committedTo)}`;
     }
-    return 'Any opening time';
-  }, [committedFrom, committedTo]);
+    return emptyLabel;
+  }, [committedFrom, committedTo, emptyLabel]);
 
   const fromDayStart = draftFrom
     ? dayStartMs(draftFrom.getFullYear(), draftFrom.getMonth(), draftFrom.getDate())
@@ -315,7 +319,7 @@ export function DateTimeRangeFilter({
 
           <Popover.Dropdown
             role="dialog"
-            aria-label="Opening time range"
+            aria-label={dialogLabel}
             p="md"
             style={{ width: 'min(94vw, 560px)', zIndex: 300 }}
           >

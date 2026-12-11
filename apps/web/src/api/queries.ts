@@ -1,11 +1,12 @@
 import {
   OrderStatus,
   PayStatus,
+  type CreateOfferRequest,
   type LoginRequest,
   type ReserveOfferRequest,
 } from '@dropvault/shared';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { apiClient, type OfferCatalogParams } from './client.js';
+import { apiClient, type AdminOrdersParams, type OfferCatalogParams } from './client.js';
 
 export const queryKeys = {
   health: ['health'] as const,
@@ -17,6 +18,9 @@ export const queryKeys = {
   orders: ['orders'] as const,
   order: (id: string) => ['order', id] as const,
   receipt: (id: string) => ['receipt', id] as const,
+  adminOfferStock: (offerId: string) => ['admin', 'offerStock', offerId] as const,
+  adminOrdersRoot: ['admin', 'orders'] as const,
+  adminOrders: (filters: AdminOrdersParams) => ['admin', 'orders', filters] as const,
 };
 
 export function useMeQuery() {
@@ -148,5 +152,35 @@ export function useClaimGiftMutation() {
       void qc.invalidateQueries({ queryKey: queryKeys.orders });
       void qc.invalidateQueries({ queryKey: queryKeys.order(res.orderId) });
     },
+  });
+}
+
+export function useCreateAdminOfferMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateOfferRequest) => apiClient.createAdminOffer(body),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.offersRoot });
+    },
+  });
+}
+
+export function useAdminOfferStockQuery(offerId: string | null | undefined, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.adminOfferStock(offerId ?? ''),
+    queryFn: () => apiClient.getAdminOfferStock(offerId!),
+    enabled: Boolean(offerId) && enabled,
+    staleTime: 0,
+    refetchInterval: 2_000,
+  });
+}
+
+export function useAdminOrdersQuery(filters: AdminOrdersParams, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.adminOrders(filters),
+    queryFn: () => apiClient.getAdminOrders(filters),
+    enabled,
+    staleTime: 0,
+    placeholderData: keepPreviousData,
   });
 }
