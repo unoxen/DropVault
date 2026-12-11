@@ -4586,3 +4586,13 @@ Confirm all Brief §6 deliverables exist and are non-empty:
 3. **Manual UI walkthrough reminder** (the 3-minute live browser sanity check for the user: keyboard `SerialPicker`, `DateTimeRangeFilter`, slow checkout webhook wait, gift claim via `docker compose logs api | grep gift.link_issued`, and Back Office live stock + webhook history).
 4. **Any anomalies or open items** noticed (e.g., `AI_LOG.md` line 131 if untouched).
 ````
+
+
+### Prompt 2
+`/test-audit validate the implementation`
+
+### Prompt 3
+`/goal` 
+Address proposed fixes and add missing test cases
+
+After each fix and a new test case run `/test-audit` to make sure no new issue comes up.

@@ -150,19 +150,19 @@ stateDiagram-v2
 
 ### KPI Overview
 
-| KPI                           | Type           | Target / Definition                                                              | Verification Method                                                                      |
-| ----------------------------- | -------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| **1. No oversell (pooled)**   | Automated      | 500 concurrent reserves vs 50 stock → exact 50 winners, 0 oversell, 0 `5xx`      | `tests/proof/01-no-oversell-pooled.proof.ts` (`./scripts/verify.sh`)                     |
-| **2a. One winner / serial**   | Automated      | 50 concurrent players contesting serial `#7` → exact 1 winner, 49 `SERIAL_TAKEN` | `tests/proof/02-serial-and-limit.proof.ts` (`./scripts/verify.sh`)                       |
-| **2b. Per-player limit**      | Automated      | 20+20 parallel reserves (limit 2) → 2 sold; same-key replay → 1 held             | `tests/proof/02-serial-and-limit.proof.ts` (`./scripts/verify.sh`)                       |
-| **3. Webhook correctness**    | Automated      | 3× succeeded (2 parallel) + late failed → 1 confirmed; tampered → `401`          | `tests/proof/03-webhook-correctness.proof.ts` + `webhooks-refunds.int.test.ts`           |
-| **4. Expiry correctness**     | Automated      | Clock advance `TTL + 1s` releases hold for Player B; late checkout `409 EXPIRED` | `tests/proof/04-expiry.proof.ts` + `orders-gifts-admin-testcontrols.int.test.ts` (gifts) |
-| **Time to first run**         | Operational    | Clean checkout → running, verified stack in `< 10 min` (2 commands)              | Clean-room cold build + `./scripts/verify.sh`                                            |
-| **Caching**                   | Written        | Explicit cache keys, TTL-only invalidation, strict never-cache list              | Defined below & aligned with D6                                                          |
-| **Latency**                   | Written        | Catalog p95 `< 80ms`; Reserve p95 `< 100ms` (bounded by `503` on saturation)     | Targets & threats analyzed below                                                         |
-| **Security**                  | Code + Written | AuthN/AuthZ, HMAC, scrypt, token hashing in v1 + pre-prod hardening plan         | Verified in code + integration tests; pre-prod list below                                |
-| **Scale**                     | Written        | 300k concurrent players in 10s for 10k-unit drop on AWS                          | Bottleneck order, redesign & AWS architecture below                                      |
-| **Own KPI: Zero Stock Drift** | Code + Ops     | `reconciliation_drift_offers = 0` continuously across all active drops           | `computeOfferStockSnapshot` (`REPEATABLE READ`), Back Office badge, proof tests          |
+| KPI                           | Type           | Target / Definition                                                                                  | Verification Method                                                                      |
+| ----------------------------- | -------------- | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| **1. No oversell (pooled)**   | Automated      | 500 concurrent reserves vs 50 stock → exact 50 winners, 0 oversell, 0 `5xx`                          | `tests/proof/01-no-oversell-pooled.proof.ts` (`./scripts/verify.sh`)                     |
+| **2a. One winner / serial**   | Automated      | 50 concurrent players contesting serial `#7` → exact 1 winner, 49 `SERIAL_TAKEN`                     | `tests/proof/02-serial-and-limit.proof.ts` (`./scripts/verify.sh`)                       |
+| **2b. Per-player limit**      | Automated      | 20+20 parallel reserves (limit 2) → 2 sold; same-key replay → 1 held                                 | `tests/proof/02-serial-and-limit.proof.ts` (`./scripts/verify.sh`)                       |
+| **3. Webhook correctness**    | Automated      | 3× succeeded (2 parallel) + late failed → 1 confirmed; tampered → `401`                              | `tests/proof/03-webhook-correctness.proof.ts` + `webhooks-refunds.int.test.ts`           |
+| **4. Expiry correctness**     | Automated      | Clock advance `TTL + 1s` releases holds, blocks late checkout (`409`), and auto-refunds late payment | `tests/proof/04-expiry.proof.ts` + `orders-gifts-admin-testcontrols.int.test.ts` (gifts) |
+| **Time to first run**         | Operational    | Clean checkout → running, verified stack in `< 10 min` (2 commands)                                  | Clean-room cold build + `./scripts/verify.sh`                                            |
+| **Caching**                   | Written        | Explicit cache keys, TTL-only invalidation, strict never-cache list                                  | Defined below & aligned with D6                                                          |
+| **Latency**                   | Written        | Catalog p95 `< 80ms`; Reserve p95 `< 100ms` (bounded by `503` on saturation)                         | Targets & threats analyzed below                                                         |
+| **Security**                  | Code + Written | AuthN/AuthZ, HMAC, scrypt, token hashing in v1 + pre-prod hardening plan                             | Verified in code + integration tests; pre-prod list below                                |
+| **Scale**                     | Written        | 300k concurrent players in 10s for 10k-unit drop on AWS                                              | Bottleneck order, redesign & AWS architecture below                                      |
+| **Own KPI: Zero Stock Drift** | Code + Ops     | `reconciliation_drift_offers = 0` continuously across all active drops                               | `computeOfferStockSnapshot` (`REPEATABLE READ`), Back Office badge, proof tests          |
 
 ---
 
