@@ -248,7 +248,7 @@ export function registerAdminRoutes(
         `SELECT id::text, payment_id, provider_event_id, event_type, received_at, result
          FROM webhook_events
          WHERE payment_id = ANY($1::uuid[])
-         ORDER BY received_at ASC, id ASC`,
+         ORDER BY id ASC`,
         [paymentIds],
       );
 

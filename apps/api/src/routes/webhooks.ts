@@ -86,7 +86,6 @@ export function registerWebhookRoutes(
       }
 
       const payload = PaymentWebhookPayload.parse(req.body);
-      const now = clock.now();
 
       const txResult = await withTransaction(
         pool,
@@ -111,6 +110,10 @@ export function registerWebhookRoutes(
              FOR UPDATE`,
             [payload.paymentId],
           );
+
+          // Sample Clock once per unit of work after acquiring the payment row lock so concurrent
+          // duplicate webhooks record monotonic received_at/updated_at timestamps in lock order.
+          const now = clock.now();
 
           const payment = payRes.rows[0];
           if (!payment) {
