@@ -3707,3 +3707,151 @@ After each fix and a new test case run /test-audit  to make sure no new issue co
 ````
 Update AI_LOG
 ````
+
+````
+
+## Conversation: DropVault Pre-Step-8 Hardening (Adversarial Review Fixes)
+
+### Prompt 1
+````
+ /goal 
+# Prompt — DropVault Pre-Step-8 Hardening (Adversarial Review Fixes)
+
+> Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the review conversation.
+
+---
+
+You are fixing **9 findings (1 Blocker, 4 Risks, 4 Minors)** identified in an adversarial review of Steps 6–7 in `/Users/admin/Projects/DropVault` (`HEAD` at `1c03509`). Read `AGENTS.md` first and follow every rule in it.
+
+Keep diffs minimal and strictly scoped to the 9 items below plus their regression tests and `AI_LOG.md`. Do not start Step 8 (back office UI) or modify backend API business logic.
+
+---
+
+## 1. [Blocker] Fix `DateTimeRangeFilter` dropdown clipped by `Card` `overflow: hidden`
+
+- **Where:** `apps/web/src/components/DateTimeRangeFilter.tsx` (lines 265–276)
+- **Bug:** Mantine's `Card` root stylesheet sets `overflow: hidden; position: relative`. `DateTimeRangeFilter` mounts inside `<DvCard>` on `CatalogPage` and sets `withinPortal={false}` on `<Popover>`, so in a real browser the entire opening-time range dialog is clipped below the bottom edge of the filter card and unusable.
+- **Fix:**
+  - Remove `withinPortal={false}` on `<Popover>` in `DateTimeRangeFilter.tsx` (use `withinPortal={true}` so the dropdown portals to `document.body` above any `overflow: hidden` container).
+  - Keep `zIndex={300}` (via `Popover`'s `zIndex` prop or dropdown style), `closeOnEscape`, and `closeOnClickOutside`.
+- **Regression test (`apps/web/test/date-time-range-filter.test.tsx`):**
+  - Wrap `<DateTimeRangeFilter>` inside `<DvCard>` and assert that once opened, the `role="dialog"` element is rendered in the document outside the card element (`expect(card.contains(dialog)).toBe(false)`).
+
+---
+
+## 2. [Risk] Fix `OfferDetailPage` broken CSS grid below `lg` breakpoint
+
+- **Where:** `apps/web/src/pages/OfferDetailPage.tsx` (lines 188–190 and line 315)
+- **Bug:** `<SimpleGrid cols={{ base: 1, lg: 12 }}>` sets a 1-column grid on viewports `< lg` (`< 1200px`), while its two children hardcode inline `style={{ gridColumn: 'span 7' }}` and `style={{ gridColumn: 'span 5' }}`. Spanning 7/5 tracks inside a 1-column grid creates 6 implicit overflow tracks and breaks mobile/tablet layout.
+- **Fix:**
+  - Replace `<SimpleGrid cols={{ base: 1, lg: 12 }} spacing="lg">` and the two inline `gridColumn: 'span ...'` stacks with Mantine `<Grid gutter="lg">` containing `<Grid.Col span={{ base: 12, lg: 7 }}>` and `<Grid.Col span={{ base: 12, lg: 5 }}>`.
+
+---
+
+## 3. [Risk] Re-clamp `quantity` and `selectedSerials` when `maxAllowed` shrinks on `OfferDetailPage`
+
+- **Where:** `apps/web/src/pages/OfferDetailPage.tsx` (lines 88–143 and 395–413)
+- **Bug:** If `maxAllowed` drops during a 2s poll (e.g., `availableCount` drops from `5` to `2` while `quantity` is `4`) or when unchecking `"Buy as a gift"` drops `maxAllowed` below `selectedSerials.length`, neither `quantity` nor `selectedSerials` is clamped. `canSubmit` becomes `false` and the Reserve button silently disables while the UI still displays the stale higher count.
+- **Fix:**
+  - Compute `maxAllowed` before the clamping effects (defaulting safely when `!offer`).
+  - Add a `useEffect` that:
+    - When `maxAllowed >= 1` and `quantity > maxAllowed`: clamps `quantity` down to `maxAllowed` (and surfaces a clear inline note if it was reduced).
+    - When `selectedSerials.length > maxAllowed`: trims `selectedSerials` to `prev.slice(0, maxAllowed)` and sets `staleSelectionNote` explaining that selection was adjusted to fit remaining stock/limit.
+- **Regression test (`apps/web/test/offer-detail-page.test.tsx`):**
+  - Test that selecting 2 serials while `"Buy as a gift"` is checked (when `selfRemaining === 1`) and then unchecking `"Buy as a gift"` trims selection to 1, displays the adjustment note, and keeps Reserve enabled; and test that a stock drop on poll clamps `quantity` to the new `maxAllowed`.
+
+---
+
+## 4. [Risk] Reset `claimMutation` when `:token` changes on `GiftClaimPage`
+
+- **Where:** `apps/web/src/pages/GiftClaimPage.tsx` (lines 16–39)
+- **Bug:** Navigating from `/gift/tokenA` (after a `200`, `404`, or `409`) to `/gift/tokenB` keeps `GiftClaimPage` mounted with stale `claimMutation` state, displaying `tokenA`'s receipt or error instead of the `"Open gift"` button for `tokenB`.
+- **Fix:**
+  - Reset mutation state whenever `token` changes (e.g., `const { reset } = claimMutation; useEffect(() => { reset(); }, [token, reset]);` — or split into a thin wrapper rendering `<GiftClaimView key={token} token={token} user={meQuery.data} />`).
+- **Regression test (`apps/web/test/gift-claim-page.test.tsx`):**
+  - Claim `/gift/token-a` (returns `404` or `200`), navigate to `/gift/token-b` in the same router, and assert the fresh `"Open gift"` button is rendered (and `token-a`'s error/receipt is gone) without auto-claiming `token-b`.
+
+---
+
+## 5. [Risk] Distinguish session-check errors (`5xx`/network) from `401` logged-out state
+
+- **Where:**
+  - `apps/web/src/pages/GiftClaimPage.tsx` (lines 21–32)
+  - `apps/web/src/pages/OrderDetailPage.tsx` (lines 43–53)
+  - `apps/web/src/pages/MyPurchasesPage.tsx` (lines 55–65)
+  - `apps/web/src/pages/AdminPlaceholderPage.tsx` (lines 10–20)
+- **Bug:** `apiClient.getMe()` maps `401` to `null` and throws `ApiError` on `5xx`/network failures, but all four auth-guarded pages check `if (!meQuery.data)` without checking `meQuery.isError`. A transient `503` or outage silently redirects authenticated users to `/login?next=...` instead of showing the error + `requestId` and a retry button.
+- **Fix:**
+  - Add a small shared component `apps/web/src/components/ui/SessionErrorCard.tsx` (exported from `src/components/ui/index.ts`) rendering `<DvAlert error={error} title="Unable to verify session" />` plus a `"Retry"` `<DvButton onClick={onRetry}>`.
+  - In all four pages, check `if (meQuery.isError)` **before** `if (!meQuery.data)` and render `<SessionErrorCard error={meQuery.error} onRetry={() => void meQuery.refetch()} />`. Only redirect to `/login?next=...` when `!meQuery.isError && !meQuery.data`.
+- **Regression test (`apps/web/test/login-and-admin.test.tsx` or `gift-claim-page.test.tsx`):**
+  - Mock `GET /api/auth/me` returning `503 SERVER_BUSY` with a `requestId` on a protected route (e.g., `/orders` or `/gift/tok`), assert the user is **NOT** redirected to `/login`, and assert the error message, `requestId`, and Retry button are rendered (and clicking Retry re-fetches `/api/auth/me`).
+
+---
+
+## 6. [Minor] Align `DEMO_ACCOUNTS` display names with `apps/api/src/db/seed.ts`
+
+- **Where:** `apps/web/src/pages/LoginPage.tsx` (lines 32–39)
+- **Bug:** `DEMO_ACCOUNTS` shows `Bram`, `Cora`, `Dax`, `Eryn` instead of the actual seeded display names in `apps/api/src/db/seed.ts`.
+- **Fix:** Update labels to match `seed.ts` verbatim:
+  - `player1`: `Player 1 (Aria Vance)`
+  - `player2`: `Player 2 (Kai Mercer)`
+  - `player3`: `Player 3 (Nova Lin)`
+  - `player4`: `Player 4 (Rook Sterling)`
+  - `player5`: `Player 5 (Zara Kestrel)`
+  - `admin`: `Admin (Vault Operator)`
+- Update any affected assertion in `apps/web/test/login-and-admin.test.tsx` if it referenced an old label.
+
+---
+
+## 7. [Minor] Clamp fallback day in `DateTimeRangeFilter.updateActiveDate` to prevent month overflow
+
+- **Where:** `apps/web/src/components/DateTimeRangeFilter.tsx` (lines 139–148)
+- **Bug:** `new Date(viewYear, viewMonth, new Date().getDate(), ...)` overflows into the next month if today is the 29th–31st and `viewMonth` has fewer days (e.g., February).
+- **Fix:**
+  ```ts
+  const maxDayInView = new Date(viewYear, viewMonth + 1, 0).getDate();
+  const fallbackDay = Math.min(new Date().getDate(), maxDayInView);
+  ```
+  Use `fallbackDay` instead of raw `new Date().getDate()`.
+- **Regression test (`apps/web/test/date-time-range-filter.test.tsx`):**
+  - With `vi.useFakeTimers()` set to `new Date(2026, 0, 31, 12, 0, 0)` (Jan 31), navigate to February (`Next month`), click an hour before selecting a day, and assert the draft date stays in February (Feb 28, not Mar 3). Make sure `vi.useRealTimers()` runs in `finally`!
+
+---
+
+## 8. [Minor] Set `staleTime: 0` on `useReceiptQuery` to match D6
+
+- **Where:** `apps/web/src/api/queries.ts` (lines 88–95)
+- **Fix:** Change `staleTime: 60_000` to `staleTime: 0` so authenticated receipt responses are never stale-cached, matching D6 verbatim.
+
+---
+
+## 9. [Minor] Preserve observed stock counters on failure in `01-no-oversell-pooled.proof.ts`
+
+- **Where:** `tests/proof/01-no-oversell-pooled.proof.ts` (lines 58–125)
+- **Bug:** Assertions (`expect(...)`) inside the `Promise.all` worker callback reject before `admin.stock(drop.id)` and `setProofMeta(...)` run on lines 105–123, so a mid-burst `503` or checkout failure prints `stock=n/a` in the failure report.
+- **Fix:**
+  - Inside `Promise.all`, collect structured outcomes (including any unexpected `5xx`, non-201 winner reserve/checkout, or non-`applied` webhook delivery as a `'failed'` outcome record rather than throwing inside `map`).
+  - Immediately after `Promise.all`, fetch `admin.stock(drop.id)` and call `setProofMeta(ctx, ...)` with the actual `total/available/reserved/sold` counters, and **then** assert zero `5xx`, zero unexpected failures, `50` winners, `450` `SOLD_OUT`, stock, orders, and invariants.
+  - Never weaken any assertion — every previous condition must still be asserted strictly.
+
+---
+
+## 10. `AI_LOG.md`, Verification & Commits
+
+1. Append this prompt verbatim to `AI_LOG.md`.
+2. Run and report actual output for:
+   - `pnpm typecheck`
+   - `pnpm test` (all workspaces including new regression tests)
+   - `pnpm format:check`
+   - `pnpm --filter @dropvault/web build`
+   - `docker compose up -d --build`
+   - `./scripts/verify.sh` (confirm all 5 KPIs PASS and `clockOffsetMs(after)=0`)
+3. Make clean conventional commits (do not squash, do not push):
+   - `fix(web): portal DateTimeRangeFilter dropdown, fix OfferDetail responsive grid, and clamp shrinking limits`
+   - `fix(web): reset GiftClaim mutation on token change, handle /me errors explicitly, and align demo names and receipt staleTime`
+   - `fix(proof): record observed stock before failing assertions in 01-no-oversell-pooled`
+   - `docs(ai-log): append pre-step-8 hardening prompt`
+
+When you finish implementation, validate it with using /test-audit 
+````
