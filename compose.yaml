@@ -55,6 +55,7 @@ services:
       retries: 15
 
   payments-mock:
+    build: .
     image: dropvault:local
     init: true
     command: ['node', '--enable-source-maps', 'apps/payments-mock/dist/main.js']
@@ -75,6 +76,7 @@ services:
       retries: 15
 
   proof-tests:
+    build: .
     image: dropvault:local
     profiles: ['test']
     init: true
