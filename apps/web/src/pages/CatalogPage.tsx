@@ -359,7 +359,9 @@ export function CatalogPage() {
           {data
             ? data.total === 0
               ? '0 drops found'
-              : `Showing ${startIdx}–${endIdx} of ${data.total} drops`
+              : data.items.length === 0
+                ? `Showing 0 of ${data.total} drops`
+                : `Showing ${startIdx}–${endIdx} of ${data.total} drops`
             : 'Loading drops…'}
         </Text>
         {offersQuery.isFetching ? <Loader size="xs" color="gold" /> : null}
@@ -373,14 +375,29 @@ export function CatalogPage() {
         <DvCard>
           <Stack align="center" gap="sm" py="lg">
             <Text fw={600} c="white">
-              No drops match these filters
+              {page > 1 && data.total > 0
+                ? 'This page is out of range'
+                : 'No drops match these filters'}
             </Text>
             <Text size="sm" c="dimmed">
-              Try widening your search, price range, or opening-time window.
+              {page > 1 && data.total > 0
+                ? 'Go back to page 1 to view matching drops.'
+                : 'Try widening your search, price range, or opening-time window.'}
             </Text>
-            <DvButton dvVariant="secondary" onClick={handleReset}>
-              Reset all filters
-            </DvButton>
+            <Group gap="xs">
+              {page > 1 && data.total > 0 ? (
+                <DvButton
+                  type="button"
+                  dvVariant="secondary"
+                  onClick={() => updateParams(() => {}, true)}
+                >
+                  Go to page 1
+                </DvButton>
+              ) : null}
+              <DvButton dvVariant="secondary" onClick={handleReset}>
+                Reset all filters
+              </DvButton>
+            </Group>
           </Stack>
         </DvCard>
       ) : data ? (

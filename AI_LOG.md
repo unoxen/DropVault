@@ -157,6 +157,23 @@ Create a prompt to adress the listed issues
 ### Prompt 32
 Create a detailed prompt for the step 9
 
+### Prompt 33
+Based on the attached task file, list all validation checkpoints required to verify the final outcome.
+- clean-machine setup
+- 4 proof tests via verify skill
+- security boundaries
+- E2E, UI, back office flows
+- deliverables/docs matching the code (for Gemini and for Claude with focus on Claude as it will be reviewed by Claude)
+- Doublecheck: "A unit can never be sold twice, and stock never goes below zero"
+
+Prepare a checklist with acceptance criteria.
+
+### Prompt 34
+continue
+
+### Prompt 35
+`/verify-dropvault`
+
 ## Conversation: DropVault Step 1 Bootstrap
 
 ### Prompt 1

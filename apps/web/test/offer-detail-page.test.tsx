@@ -468,4 +468,72 @@ describe('OfferDetailPage', () => {
     ).toBeInTheDocument();
     expect(meCalls).toBe(2);
   });
+
+  it('stops 2s polling on OfferDetailPage when offer endpoint returns 404', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let offerCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+        if (url === `/api/offers/${OFFER_ID}`) {
+          offerCalls += 1;
+          return makeJsonResponse(404, {
+            code: 'NOT_FOUND',
+            message: 'Offer not found',
+            requestId: 'req-offer-404',
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      const { qc } = renderOfferPage();
+
+      expect(await screen.findByText('Offer not found')).toBeInTheDocument();
+      expect(offerCalls).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(offerCalls).toBe(1);
+      qc.clear();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('continues 2s polling on OfferDetailPage through transient 503 and recovers automatically', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let offerCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+        if (url === `/api/offers/${OFFER_ID}`) {
+          offerCalls += 1;
+          if (offerCalls === 1) {
+            return makeJsonResponse(503, {
+              code: 'SERVER_BUSY',
+              message: 'Offer service busy',
+              requestId: 'req-offer-503',
+            });
+          }
+          return makeJsonResponse(200, makeOfferDetail());
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      const { qc } = renderOfferPage();
+
+      expect(await screen.findByText('Offer service busy')).toBeInTheDocument();
+      expect(offerCalls).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(await screen.findByText('Obsidian Founder Crate')).toBeInTheDocument();
+      expect(offerCalls).toBeGreaterThanOrEqual(2);
+      qc.clear();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

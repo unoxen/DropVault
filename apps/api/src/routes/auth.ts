@@ -24,7 +24,7 @@ function cookieOptions(config: AppConfig) {
     httpOnly: true,
     sameSite: 'lax' as const,
     path: '/',
-    secure: config.PUBLIC_APP_URL.startsWith('https://'),
+    secure: config.APP_ENV === 'production' || config.PUBLIC_APP_URL.startsWith('https://'),
     maxAge: config.SESSION_TTL_HOURS * 3600,
   };
 }

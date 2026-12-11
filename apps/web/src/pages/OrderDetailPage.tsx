@@ -339,7 +339,7 @@ export function OrderDetailPage() {
       ) : null}
 
       {/* EXPIRED / LATE REFUND / PAYMENT FAILED */}
-      {order.status === OrderStatus.EXPIRED && order.refundedLate ? (
+      {order.refundedLate ? (
         <DvAlert
           tone="warning"
           title={
@@ -350,9 +350,13 @@ export function OrderDetailPage() {
         >
           <Stack gap={4}>
             <Text size="sm">
-              {order.paymentStatus === PayStatus.REFUNDED
-                ? 'Payment arrived after your reservation expired — refunded.'
-                : 'Payment arrived after your reservation expired — automatic refund in progress…'}
+              {order.status === OrderStatus.PAYMENT_FAILED
+                ? order.paymentStatus === PayStatus.REFUNDED
+                  ? 'Payment arrived after payment failed — refunded.'
+                  : 'Payment arrived after payment failed — automatic refund in progress…'
+                : order.paymentStatus === PayStatus.REFUNDED
+                  ? 'Payment arrived after your reservation expired — refunded.'
+                  : 'Payment arrived after your reservation expired — automatic refund in progress…'}
             </Text>
             <Text size="xs" c="dimmed">
               No receipt was issued and your purchase limit was not consumed.

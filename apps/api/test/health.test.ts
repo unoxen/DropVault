@@ -342,4 +342,46 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
     expect(output).not.toContain('raw-secret-password-999');
     expect(output).not.toContain('raw-set-cookie-000');
   });
+
+  it('scrubs raw gift bearer tokens from HTTP access logs on /gift/:token', async () => {
+    const chunks: string[] = [];
+    const loggerStream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(String(chunk));
+        cb();
+      },
+    });
+
+    const emptyPool = {
+      query: async () => ({ rows: [] }),
+    } as unknown as pg.Pool;
+
+    const app = buildServer({
+      config: makeConfig({ LOG_LEVEL: 'info' }),
+      pool: emptyPool,
+      clock: new FixedClock(new Date('2026-07-01T10:20:30.000Z')),
+      version: '0.1.0',
+      loggerStream,
+    });
+
+    const rawGiftToken = 'super_secret_256bit_gift_token_value_12345';
+    const encodedGiftToken = 'second_secret_256bit_gift_token_value_67890';
+    await app.inject({
+      method: 'GET',
+      url: `/gift/${rawGiftToken}?ref=test`,
+      headers: { accept: 'text/html' },
+    });
+    await app.inject({
+      method: 'GET',
+      url: `/login?next=%2Fgift%2F${encodedGiftToken}&from=redirect`,
+      headers: { accept: 'text/html' },
+    });
+    await app.close();
+
+    const output = chunks.join('');
+    expect(output).toContain('/gift/[REDACTED]?ref=test');
+    expect(output).toContain('/login?next=%2Fgift%2F[REDACTED]&from=redirect');
+    expect(output).not.toContain(rawGiftToken);
+    expect(output).not.toContain(encodedGiftToken);
+  });
 });

@@ -1,14 +1,26 @@
 import { z } from 'zod';
 
-const EnvSchema = z.object({
-  APP_ENV: z.enum(['local', 'production']),
-  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
-  PUBLIC_URL: z.string().url(),
-  API_INTERNAL_URL: z.string().url(),
-  WEBHOOK_SECRET: z.string().min(32),
-  PROVIDER_API_KEY: z.string().min(32),
-  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
-});
+const EnvSchema = z
+  .object({
+    APP_ENV: z.enum(['local', 'production']),
+    PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+    PUBLIC_URL: z.string().url(),
+    API_INTERNAL_URL: z.string().url(),
+    WEBHOOK_SECRET: z.string().min(32),
+    PROVIDER_API_KEY: z.string().min(32),
+    LOG_LEVEL: z
+      .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
+      .default('info'),
+  })
+  .superRefine((val, ctx) => {
+    if (val.APP_ENV === 'production') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['APP_ENV'],
+        message: 'payments-mock cannot run when APP_ENV=production',
+      });
+    }
+  });
 
 export type PaymentsMockConfig = z.infer<typeof EnvSchema>;
 

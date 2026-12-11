@@ -48,6 +48,13 @@ export function getServerWorkers(app: FastifyInstance): ServerWorkers | undefine
   return serverWorkersMap.get(app);
 }
 
+function scrubGiftUrl(url: unknown): unknown {
+  if (typeof url !== 'string') return url;
+  return url
+    .replace(/\/gift\/[^/?#]+/g, '/gift/[REDACTED]')
+    .replace(/%2[fF]gift%2[fF][^/?#&]+/g, '%2Fgift%2F[REDACTED]');
+}
+
 export function buildServer(deps: ServerDeps): FastifyInstance {
   const { config, pool, clock, version, loggerStream } = deps;
 
@@ -62,6 +69,31 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         'res.headers["set-cookie"]',
         '*.password',
       ],
+      serializers: {
+        // Scrub raw 256-bit gift bearer tokens from HTTP access logs while keeping standard fields.
+        req(req) {
+          const raw = req as {
+            method?: unknown;
+            url?: unknown;
+            host?: unknown;
+            hostname?: unknown;
+            remoteAddress?: unknown;
+            remotePort?: unknown;
+            headers?: unknown;
+          };
+          const out: Record<string, unknown> = {
+            method: raw.method,
+            url: scrubGiftUrl(raw.url),
+            host: raw.host ?? raw.hostname,
+            remoteAddress: raw.remoteAddress,
+            remotePort: raw.remotePort,
+          };
+          if (raw.headers !== undefined) {
+            out.headers = raw.headers;
+          }
+          return out;
+        },
+      },
       ...(loggerStream
         ? { stream: loggerStream }
         : process.stdout.isTTY

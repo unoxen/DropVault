@@ -47,6 +47,10 @@ function GiftClaimView({ token, user }: { token: string | undefined; user: AuthU
   };
 
   const apiError = claimMutation.error instanceof ApiError ? claimMutation.error : null;
+  const isInvalidLinkError =
+    apiError !== null && (apiError.code === ErrorCode.GIFT_LINK_INVALID || apiError.status === 404);
+  const isTransientError =
+    claimMutation.isError && apiError?.code !== ErrorCode.ALREADY_CLAIMED && !isInvalidLinkError;
 
   return (
     <Center py="xl">
@@ -117,7 +121,7 @@ function GiftClaimView({ token, user }: { token: string | undefined; user: AuthU
               Go to My Purchases
             </DvButton>
           </Stack>
-        ) : apiError ? (
+        ) : isInvalidLinkError ? (
           <Stack gap="md">
             <DvAlert error={apiError} title="Unable to open gift">
               <Text size="sm">
@@ -138,6 +142,11 @@ function GiftClaimView({ token, user }: { token: string | undefined; user: AuthU
               Signed in as <strong>{user.displayName}</strong> (@{user.username}). Click below to
               open your gift and reveal your receipt.
             </Text>
+            {isTransientError ? (
+              <div style={{ width: '100%', textAlign: 'left' }}>
+                <DvAlert error={claimMutation.error} title="Unable to open gift" />
+              </div>
+            ) : null}
             <DvButton
               size="md"
               fullWidth

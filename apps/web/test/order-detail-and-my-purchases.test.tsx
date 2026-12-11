@@ -465,4 +465,152 @@ describe('OrderDetailPage & MyPurchasesPage', () => {
     expect(await screen.findByText('Reservation expired')).toBeInTheDocument();
     expect(meCalls).toBe(2);
   });
+
+  it('shows late-refund banner on payment_failed order with refundedLate=true on OrderDetailPage and MyPurchasesPage', async () => {
+    const failedLateOrder = makeOrder({
+      status: 'payment_failed',
+      paymentStatus: 'refund_pending',
+      refundedLate: true,
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+      if (url === `/api/orders/${ORDER_ID}`) {
+        return makeJsonResponse(200, {
+          order: failedLateOrder,
+          serverTime: '2026-12-11T01:10:00.000Z',
+        });
+      }
+      if (url === '/api/orders') {
+        return makeJsonResponse(200, {
+          items: [failedLateOrder],
+          serverTime: '2026-12-11T01:10:00.000Z',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const detailRender = renderOrdersApp(`/orders/${ORDER_ID}`);
+    expect(await screen.findByText('Late payment refund in progress')).toBeInTheDocument();
+    expect(
+      screen.getByText('Payment arrived after payment failed — automatic refund in progress…'),
+    ).toBeInTheDocument();
+    detailRender.qc.clear();
+    detailRender.unmount();
+
+    const listRender = renderOrdersApp('/orders');
+    expect(await screen.findByText('Late payment refund in progress')).toBeInTheDocument();
+    expect(
+      screen.getByText('Payment arrived after payment failed — automatic refund in progress…'),
+    ).toBeInTheDocument();
+    listRender.qc.clear();
+  });
+
+  it('stops 1s polling on OrderDetailPage when order fetch returns 401 after an initial reserved state', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let orderCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+        if (url === `/api/orders/${ORDER_ID}`) {
+          orderCalls += 1;
+          if (orderCalls === 1) {
+            return makeJsonResponse(200, {
+              order: makeOrder({ status: 'reserved', paymentStatus: 'pending' }),
+              serverTime: '2026-12-11T01:00:00.000Z',
+            });
+          }
+          return makeJsonResponse(401, {
+            code: 'UNAUTHORIZED',
+            message: 'Session expired',
+            requestId: 'req-order-401',
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      const { qc } = renderOrdersApp(`/orders/${ORDER_ID}`);
+
+      expect(
+        await screen.findByText(/waiting for signed payment webhook confirmation/i),
+      ).toBeInTheDocument();
+      expect(orderCalls).toBe(1);
+
+      // Next 1s poll hits 401; further timer ticks must not keep polling
+      await vi.advanceTimersByTimeAsync(1_200);
+      await waitFor(() => {
+        expect(orderCalls).toBe(2);
+      });
+
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(orderCalls).toBe(2);
+      qc.clear();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('continues 1s polling on OrderDetailPage through transient 503 and recovers when webhook confirms', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let orderCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+        if (url === `/api/orders/${ORDER_ID}`) {
+          orderCalls += 1;
+          if (orderCalls === 1) {
+            return makeJsonResponse(200, {
+              order: makeOrder({ status: 'reserved', paymentStatus: 'pending' }),
+              serverTime: '2026-12-11T01:00:00.000Z',
+            });
+          }
+          if (orderCalls === 2) {
+            return makeJsonResponse(503, {
+              code: 'SERVER_BUSY',
+              message: 'Temporary busy',
+              requestId: 'req-order-503',
+            });
+          }
+          return makeJsonResponse(200, {
+            order: makeOrder({
+              status: 'confirmed',
+              paymentStatus: 'succeeded',
+              receiptId: 'rcpt_recovered_503',
+              confirmedAt: '2026-12-11T01:00:02.000Z',
+            }),
+            serverTime: '2026-12-11T01:00:02.000Z',
+          });
+        }
+        if (url === '/api/receipts/rcpt_recovered_503') {
+          return makeJsonResponse(200, makeReceipt('rcpt_recovered_503'));
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      const { qc } = renderOrdersApp(`/orders/${ORDER_ID}`);
+
+      expect(
+        await screen.findByText(/waiting for signed payment webhook confirmation/i),
+      ).toBeInTheDocument();
+      expect(orderCalls).toBe(1);
+
+      // Tick 1 hits transient 503; tick 2 recovers to confirmed
+      await vi.advanceTimersByTimeAsync(1_100);
+      await waitFor(() => {
+        expect(orderCalls).toBe(2);
+      });
+
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(await screen.findByText('rcpt_recovered_503')).toBeInTheDocument();
+      expect(orderCalls).toBe(3);
+      qc.clear();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

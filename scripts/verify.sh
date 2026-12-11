@@ -23,6 +23,32 @@ if command -v curl >/dev/null 2>&1; then
   fi
 fi
 
+reset_clock_if_shifted() {
+  local exit_code=$?
+  if ! command -v curl >/dev/null 2>&1; then
+    exit "$exit_code"
+  fi
+  local health
+  health="$(curl -fsS --max-time 3 "$API_HEALTH_URL" 2>/dev/null || true)"
+  if [[ -n "$health" && "$health" != *'"clockOffsetMs":0'* ]]; then
+    local token="${TEST_CONTROL_TOKEN:-}"
+    if [[ -z "$token" && -f .env ]]; then
+      token="$(awk -F= '/^TEST_CONTROL_TOKEN=/{print substr($0, index($0, "=") + 1); exit}' .env)"
+    fi
+    if [[ -n "$token" ]]; then
+      local api_base="${API_HEALTH_URL%/api/health}"
+      curl -fsS --max-time 5 -X POST \
+        -H "X-Test-Token: $token" \
+        "${api_base}/__test/clock/reset" >/dev/null 2>&1 || true
+    fi
+  fi
+  exit "$exit_code"
+}
+
+trap reset_clock_if_shifted EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 docker compose --profile test run --rm --no-deps \
   -e PROOF_REPEAT="${PROOF_REPEAT:-1}" \
   proof-tests

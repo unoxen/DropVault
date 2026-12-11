@@ -50,4 +50,15 @@ describe('payments-mock parseConfig', () => {
       },
     );
   });
+
+  it('refuses to boot when APP_ENV=production', () => {
+    assert.throws(
+      () => parseConfig({ ...validEnv, APP_ENV: 'production' }),
+      (err: unknown) => {
+        assert.ok(err instanceof ConfigError);
+        assert.ok(err.issues.some((i) => i.key === 'APP_ENV'));
+        return true;
+      },
+    );
+  });
 });

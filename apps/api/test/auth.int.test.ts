@@ -274,6 +274,32 @@ describe.skipIf(!databaseUrl)('Auth & session integration', () => {
     } finally {
       await app.close();
     }
+
+    // Production env must enforce Secure even if PUBLIC_APP_URL is http://
+    const prodApp = buildServer({
+      config: makeConfig(dbUrl, {
+        APP_ENV: 'production',
+        TEST_CONTROLS: false,
+        PUBLIC_APP_URL: 'http://dropvault.internal',
+      }),
+      pool,
+      clock: new ControllableClock(),
+      version: '0.1.0',
+    });
+
+    try {
+      const prodLogin = await prodApp.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        payload: { username: 'player1', password: 'player1234' },
+      });
+      expect(prodLogin.statusCode).toBe(200);
+      const prodCookie = String(prodLogin.headers['set-cookie']);
+      expect(prodCookie).toContain('Secure');
+      expect(prodCookie).toContain('HttpOnly');
+    } finally {
+      await prodApp.close();
+    }
   });
 
   it('revokes prior session when logging in again with an existing session cookie', async () => {

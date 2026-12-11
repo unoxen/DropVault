@@ -290,12 +290,23 @@ function OrderRowCard({
           </Stack>
         </Group>
 
-        {order.status === OrderStatus.EXPIRED && order.refundedLate ? (
-          <DvAlert tone="warning" title="Late payment refunded">
+        {order.refundedLate ? (
+          <DvAlert
+            tone="warning"
+            title={
+              order.paymentStatus === PayStatus.REFUNDED
+                ? 'Late payment refunded'
+                : 'Late payment refund in progress'
+            }
+          >
             <Text size="xs">
-              {order.paymentStatus === PayStatus.REFUNDED
-                ? 'Payment arrived after your reservation expired — refunded.'
-                : 'Payment arrived after your reservation expired — automatic refund in progress…'}
+              {order.status === OrderStatus.PAYMENT_FAILED
+                ? order.paymentStatus === PayStatus.REFUNDED
+                  ? 'Payment arrived after payment failed — refunded.'
+                  : 'Payment arrived after payment failed — automatic refund in progress…'
+                : order.paymentStatus === PayStatus.REFUNDED
+                  ? 'Payment arrived after your reservation expired — refunded.'
+                  : 'Payment arrived after your reservation expired — automatic refund in progress…'}
             </Text>
           </DvAlert>
         ) : null}

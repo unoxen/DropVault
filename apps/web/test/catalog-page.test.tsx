@@ -232,4 +232,37 @@ describe('CatalogPage', () => {
     });
     expect(screen.getByTestId('catalog-url').textContent).toContain('page=2');
   });
+
+  it('handles out-of-range page without inverted range and offers Go to page 1 preserving active filters', async () => {
+    const user = userEvent.setup();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/games') {
+        return makeJsonResponse(200, GAMES_RESPONSE);
+      }
+      if (url.startsWith('/api/offers')) {
+        const isPage5 = url.includes('page=5');
+        return makeJsonResponse(200, {
+          items: isPage5 ? [] : [OFFER_LIVE],
+          total: 12,
+          page: isPage5 ? 5 : 1,
+          pageSize: 24,
+          serverTime: '2026-12-11T01:00:00.000Z',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderCatalog('/?game=aether-rift&page=5');
+
+    expect(await screen.findByText('Showing 0 of 12 drops')).toBeInTheDocument();
+    expect(screen.queryByText(/97–12/)).not.toBeInTheDocument();
+    expect(screen.getByText('This page is out of range')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Go to page 1' }));
+
+    expect(await screen.findByText('Obsidian Founder Crate')).toBeInTheDocument();
+    expect(screen.getByTestId('catalog-url').textContent).toBe('/?game=aether-rift');
+  });
 });

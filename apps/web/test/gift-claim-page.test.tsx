@@ -346,4 +346,85 @@ describe('GiftClaimPage', () => {
     expect(await screen.findByRole('button', { name: 'Open gift' })).toBeInTheDocument();
     expect(meCalls).toBe(2);
   });
+
+  it('keeps Open gift retry button on transient 503 SERVER_BUSY and recovers on retry', async () => {
+    const user = userEvent.setup();
+    let claimCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        return makeJsonResponse(200, { user: AUTH_USER });
+      }
+      if (url === '/api/gifts/claim') {
+        claimCalls += 1;
+        if (claimCalls === 1) {
+          return makeJsonResponse(
+            503,
+            {
+              code: 'SERVER_BUSY',
+              message: 'Service temporarily busy, please retry',
+              requestId: 'req-gift-claim-503',
+            },
+            'req-gift-claim-503',
+          );
+        }
+        return makeJsonResponse(200, CLAIM_SUCCESS_RESPONSE);
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderGiftRoute('/gift/transient-503-tok');
+
+    await user.click(await screen.findByRole('button', { name: 'Open gift' }));
+
+    expect(await screen.findByText('Service temporarily busy, please retry')).toBeInTheDocument();
+    expect(screen.getByText('Request ID: req-gift-claim-503')).toBeInTheDocument();
+    expect(
+      screen.queryByText(/invalid, expired, or belongs to a different account/i),
+    ).not.toBeInTheDocument();
+
+    const retryBtn = screen.getByRole('button', { name: 'Open gift' });
+    expect(retryBtn).toBeEnabled();
+
+    await user.click(retryBtn);
+    expect(await screen.findByText('Gift unlocked!')).toBeInTheDocument();
+    expect(claimCalls).toBe(2);
+  });
+
+  it('shows error alert and keeps Open gift retry button on non-ApiError network failure', async () => {
+    const user = userEvent.setup();
+    let claimCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        return makeJsonResponse(200, { user: AUTH_USER });
+      }
+      if (url === '/api/gifts/claim') {
+        claimCalls += 1;
+        if (claimCalls === 1) {
+          throw new TypeError('Failed to fetch');
+        }
+        return makeJsonResponse(200, CLAIM_SUCCESS_RESPONSE);
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderGiftRoute('/gift/network-err-tok');
+
+    await user.click(await screen.findByRole('button', { name: 'Open gift' }));
+
+    expect(await screen.findByText('Failed to fetch')).toBeInTheDocument();
+    expect(
+      screen.queryByText(/invalid, expired, or belongs to a different account/i),
+    ).not.toBeInTheDocument();
+
+    const retryBtn = screen.getByRole('button', { name: 'Open gift' });
+    expect(retryBtn).toBeEnabled();
+
+    await user.click(retryBtn);
+    expect(await screen.findByText('Gift unlocked!')).toBeInTheDocument();
+    expect(claimCalls).toBe(2);
+  });
 });

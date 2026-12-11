@@ -53,12 +53,22 @@ export function useOfferQuery(
   id: string | undefined,
   options?: { refetchInterval?: number | false },
 ) {
+  const interval = options?.refetchInterval ?? 2_000;
   return useQuery({
     queryKey: queryKeys.offer(id ?? ''),
     queryFn: () => apiClient.getOffer(id!),
     enabled: Boolean(id),
     staleTime: 0,
-    refetchInterval: options?.refetchInterval ?? 2_000,
+    refetchInterval:
+      interval === false
+        ? false
+        : (query) => {
+            const err = query.state.error;
+            if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+              return false;
+            }
+            return interval;
+          },
   });
 }
 
@@ -78,6 +88,10 @@ export function useOrderQuery(id: string | undefined, enabled = true) {
     enabled: Boolean(id) && enabled,
     staleTime: 0,
     refetchInterval: (query) => {
+      const err = query.state.error;
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        return false;
+      }
       const order = query.state.data?.order;
       if (!order) return false;
       if (
