@@ -6,7 +6,7 @@ import {
   type ReserveOfferRequest,
 } from '@dropvault/shared';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { apiClient, type AdminOrdersParams, type OfferCatalogParams } from './client.js';
+import { ApiError, apiClient, type AdminOrdersParams, type OfferCatalogParams } from './client.js';
 
 export const queryKeys = {
   health: ['health'] as const,
@@ -49,13 +49,16 @@ export function useOffersQuery(filters: OfferCatalogParams) {
   });
 }
 
-export function useOfferQuery(id: string | undefined) {
+export function useOfferQuery(
+  id: string | undefined,
+  options?: { refetchInterval?: number | false },
+) {
   return useQuery({
     queryKey: queryKeys.offer(id ?? ''),
     queryFn: () => apiClient.getOffer(id!),
     enabled: Boolean(id),
     staleTime: 0,
-    refetchInterval: 2_000,
+    refetchInterval: options?.refetchInterval ?? 2_000,
   });
 }
 
@@ -171,7 +174,13 @@ export function useAdminOfferStockQuery(offerId: string | null | undefined, enab
     queryFn: () => apiClient.getAdminOfferStock(offerId!),
     enabled: Boolean(offerId) && enabled,
     staleTime: 0,
-    refetchInterval: 2_000,
+    refetchInterval: (query) => {
+      const err = query.state.error;
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        return false;
+      }
+      return 2_000;
+    },
   });
 }
 

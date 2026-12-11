@@ -484,4 +484,104 @@ describe('AdminOrdersPage', () => {
     });
     expect(await screen.findByText('Showing 1–25 of 30 orders')).toBeInTheDocument();
   });
+
+  it('offers a Go to page 1 escape hatch when visiting an out-of-range page without filters', async () => {
+    const user = userEvent.setup();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith('/api/offers?')) {
+        return makeJsonResponse(200, {
+          items: [],
+          total: 0,
+          page: 1,
+          pageSize: 100,
+          serverTime: '2026-12-11T01:05:00.000Z',
+        });
+      }
+      if (url.startsWith('/api/admin/orders')) {
+        const parsed = new URL(url, 'http://localhost:8080');
+        const pageNum = Number(parsed.searchParams.get('page') ?? '1');
+        if (pageNum === 2) {
+          return makeJsonResponse(200, {
+            items: [],
+            total: 5,
+            page: 2,
+            pageSize: 25,
+            serverTime: '2026-12-11T01:05:00.000Z',
+          });
+        }
+        return makeJsonResponse(200, {
+          items: [ORDER_GIFT_CONFIRMED],
+          total: 5,
+          page: 1,
+          pageSize: 25,
+          serverTime: '2026-12-11T01:05:00.000Z',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOrders('/admin/orders?page=2');
+
+    expect(await screen.findByText('No orders found')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Reset all filters' })).not.toBeInTheDocument();
+
+    // Pagination control is rendered for out-of-range page > 1 and page 1 button is clickable
+    await user.click(screen.getByRole('button', { name: '1' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('orders-url')).toHaveTextContent('/admin/orders?page=1');
+    });
+    expect(await screen.findByText('Obsidian Founder Crate')).toBeInTheDocument();
+  });
+
+  it('navigates cleanly via Go to page 1 button on an out-of-range empty page', async () => {
+    const user = userEvent.setup();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith('/api/offers?')) {
+        return makeJsonResponse(200, {
+          items: [],
+          total: 0,
+          page: 1,
+          pageSize: 100,
+          serverTime: '2026-12-11T01:05:00.000Z',
+        });
+      }
+      if (url.startsWith('/api/admin/orders')) {
+        const parsed = new URL(url, 'http://localhost:8080');
+        const pageNum = Number(parsed.searchParams.get('page') ?? '1');
+        if (pageNum === 2) {
+          return makeJsonResponse(200, {
+            items: [],
+            total: 5,
+            page: 2,
+            pageSize: 25,
+            serverTime: '2026-12-11T01:05:00.000Z',
+          });
+        }
+        return makeJsonResponse(200, {
+          items: [ORDER_GIFT_CONFIRMED],
+          total: 5,
+          page: 1,
+          pageSize: 25,
+          serverTime: '2026-12-11T01:05:00.000Z',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOrders('/admin/orders?page=2');
+
+    expect(await screen.findByText('No orders found')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Reset all filters' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Go to page 1' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('orders-url')).toHaveTextContent('/admin/orders');
+    });
+    expect(await screen.findByText('Obsidian Founder Crate')).toBeInTheDocument();
+  });
 });

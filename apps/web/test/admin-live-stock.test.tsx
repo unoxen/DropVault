@@ -395,4 +395,172 @@ describe('AdminLiveStockPage', () => {
       vi.useRealTimers();
     }
   });
+
+  it('polls stock endpoint but does not re-poll fallback GET /api/offers/:id for deep-linked offers', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let offerDetailCalls = 0;
+      let stockCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('/api/offers?')) {
+          return makeJsonResponse(200, {
+            items: [OFFER_1],
+            total: 1,
+            page: 1,
+            pageSize: 12,
+            serverTime: '2026-12-11T01:00:00.000Z',
+          });
+        }
+        if (url === `/api/offers/${DEEP_OFFER.id}`) {
+          offerDetailCalls += 1;
+          return makeJsonResponse(200, {
+            offer: DEEP_OFFER,
+            units: [],
+            myUsage: null,
+            serverTime: '2026-12-11T01:00:00.000Z',
+          });
+        }
+        if (url === `/api/admin/offers/${DEEP_OFFER.id}/stock`) {
+          stockCalls += 1;
+          return makeJsonResponse(200, {
+            offerId: DEEP_OFFER.id,
+            stockType: 'pooled',
+            total: 200,
+            available: 150 - (stockCalls - 1),
+            reserved: 25 + (stockCalls - 1),
+            sold: 25,
+            dropState: 'live',
+            reconcile: { ok: true, diffs: [] },
+            serverTime: '2026-12-11T01:00:00.000Z',
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      renderLiveStock(`/admin/stock?offerId=${DEEP_OFFER.id}`);
+
+      expect(await screen.findByRole('heading', { name: 'Deep Link Relic' })).toBeInTheDocument();
+      expect(screen.getByText('Reconciled')).toBeInTheDocument();
+      expect(offerDetailCalls).toBe(1);
+      expect(stockCalls).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(4_500);
+      await waitFor(() => {
+        expect(stockCalls).toBeGreaterThanOrEqual(3);
+      });
+      expect(offerDetailCalls).toBe(1);
+      expect(screen.getByRole('progressbar', { name: 'Stock availability' })).not.toHaveAttribute(
+        'aria-valuenow',
+        '150',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops 2s polling on terminal 404 error and allows manual Retry', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      let stockCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('/api/offers?')) {
+          return makeJsonResponse(200, {
+            items: [OFFER_1],
+            total: 1,
+            page: 1,
+            pageSize: 12,
+            serverTime: '2026-12-11T01:00:00.000Z',
+          });
+        }
+        if (url === `/api/admin/offers/${OFFER_1.id}/stock`) {
+          stockCalls += 1;
+          return makeJsonResponse(404, {
+            code: 'NOT_FOUND',
+            message: 'Offer not found',
+            requestId: 'req-stock-404',
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      renderLiveStock();
+
+      expect(await screen.findByText('Unable to load live stock')).toBeInTheDocument();
+      expect(screen.getByText('Offer not found')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+      expect(stockCalls).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(4_500);
+      expect(stockCalls).toBe(1);
+      expect(screen.getByText('Unable to load live stock')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Retry' }));
+      await waitFor(() => {
+        expect(stockCalls).toBe(2);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('continues 2s polling after transient 503 error and recovers automatically', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let stockCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('/api/offers?')) {
+          return makeJsonResponse(200, {
+            items: [OFFER_1],
+            total: 1,
+            page: 1,
+            pageSize: 12,
+            serverTime: '2026-12-11T01:00:00.000Z',
+          });
+        }
+        if (url === `/api/admin/offers/${OFFER_1.id}/stock`) {
+          stockCalls += 1;
+          if (stockCalls === 1) {
+            return makeJsonResponse(503, {
+              code: 'SERVER_BUSY',
+              message: 'Lock timeout on stock snapshot',
+              requestId: 'req-stock-503',
+            });
+          }
+          return makeJsonResponse(200, {
+            offerId: OFFER_1.id,
+            stockType: 'numbered',
+            total: 100,
+            available: 70,
+            reserved: 10,
+            sold: 20,
+            dropState: 'live',
+            reconcile: { ok: true, diffs: [] },
+            serverTime: '2026-12-11T01:00:02.000Z',
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      renderLiveStock();
+
+      expect(await screen.findByText('Unable to load live stock')).toBeInTheDocument();
+      expect(stockCalls).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(2_100);
+      await waitFor(() => {
+        expect(stockCalls).toBeGreaterThanOrEqual(2);
+      });
+      expect(await screen.findByText('Reconciled')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

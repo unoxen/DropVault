@@ -248,10 +248,23 @@ export function AdminOrdersPage() {
             <Text size="sm" c="dimmed">
               Try clearing active filters or refreshing after a reservation is created.
             </Text>
-            {hasFilters ? (
-              <DvButton type="button" dvVariant="secondary" onClick={handleReset}>
-                Reset all filters
-              </DvButton>
+            {page > 1 || hasFilters ? (
+              <Group gap="xs">
+                {page > 1 ? (
+                  <DvButton
+                    type="button"
+                    dvVariant="secondary"
+                    onClick={() => updateParams(() => {}, true)}
+                  >
+                    Go to page 1
+                  </DvButton>
+                ) : null}
+                {hasFilters ? (
+                  <DvButton type="button" dvVariant="secondary" onClick={handleReset}>
+                    Reset all filters
+                  </DvButton>
+                ) : null}
+              </Group>
             ) : null}
           </Stack>
         </DvCard>
@@ -463,10 +476,10 @@ export function AdminOrdersPage() {
         </DvCard>
       ) : null}
 
-      {data && data.total > PAGE_SIZE ? (
+      {data && (data.total > PAGE_SIZE || page > 1) ? (
         <Center pt="sm">
           <Pagination
-            total={totalPages}
+            total={Math.max(totalPages, 1)}
             value={page}
             color="gold"
             onChange={(nextPage) => updateParams((sp) => sp.set('page', String(nextPage)), false)}

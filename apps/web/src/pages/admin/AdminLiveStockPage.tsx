@@ -94,7 +94,9 @@ export function AdminLiveStockPage() {
   );
 
   const shouldFetchFallback = Boolean(selectedOfferId) && !offersQuery.isLoading && !selectedInList;
-  const fallbackOfferQuery = useOfferQuery(shouldFetchFallback ? selectedOfferId! : undefined);
+  const fallbackOfferQuery = useOfferQuery(shouldFetchFallback ? selectedOfferId! : undefined, {
+    refetchInterval: false,
+  });
   const selectedOffer = selectedInList ?? fallbackOfferQuery.data?.offer ?? null;
 
   const stockQuery = useAdminOfferStockQuery(selectedOfferId);

@@ -4117,3 +4117,96 @@ Address proposed fixes and add missing test cases
 
 After each fix and a new test case run /test-audit  to make sure no new issue comes up.
 ````
+
+
+### Prompt 3
+````
+/goal 
+# Step 8 Fixes Prompt — Back Office Polling & Out-of-Range Pagination Hardening
+
+Apply these 3 small, focused fixes from the Step 8 adversarial review in `/Users/admin/Projects/DropVault`. Keep diffs minimal and strictly scoped to `apps/web` (plus `AI_LOG.md`).
+
+---
+
+## 1. [Risk] Stop Polling Full `GET /api/offers/:id` (`units` payload) from `AdminLiveStockPage`
+
+- **Files:**
+  - `apps/web/src/api/queries.ts`
+  - `apps/web/src/pages/admin/AdminLiveStockPage.tsx`
+- **Problem:** When the selected drop is not on the currently displayed drop-selector page, `AdminLiveStockPage` calls `useOfferQuery(selectedOfferId)` solely to read static metadata (`title`, `gameName`, `category`, `opensAt`, `endsAt`). Because `useOfferQuery` hardcodes `refetchInterval: 2_000`, it polls `GET /api/offers/:id` (including up to `10,000` `units` rows on numbered drops) every 2 seconds in parallel with `GET /api/admin/offers/:id/stock`.
+- **Fix:**
+  1. In `apps/web/src/api/queries.ts`, extend `useOfferQuery` with an optional second parameter:
+     ```ts
+     export function useOfferQuery(
+       id: string | undefined,
+       options?: { refetchInterval?: number | false },
+     ) {
+       return useQuery({
+         queryKey: queryKeys.offer(id ?? ''),
+         queryFn: () => apiClient.getOffer(id!),
+         enabled: Boolean(id),
+         staleTime: 0,
+         refetchInterval: options?.refetchInterval ?? 2_000,
+       });
+     }
+     ```
+  2. In `apps/web/src/pages/admin/AdminLiveStockPage.tsx`, pass `{ refetchInterval: false }` to the fallback metadata query:
+     ```ts
+     const fallbackOfferQuery = useOfferQuery(
+       shouldFetchFallback ? selectedOfferId! : undefined,
+       { refetchInterval: false },
+     );
+     ```
+- **Regression test (`apps/web/test/admin-live-stock.test.tsx`):**
+  - Under fake timers, render `/admin/stock?offerId=<DEEP_OFFER.id>` (absent from page 1 of `GET /api/offers`), advance timers by `4_500` ms, and assert:
+    - `GET /api/admin/offers/<id>/stock` IS polled multiple times (`>= 3` calls).
+    - `GET /api/offers/<id>` is called **exactly once** (never re-polled).
+
+---
+
+## 2. [Minor] Stop 2s Polling on Terminal `4xx` Errors in `useAdminOfferStockQuery`
+
+- **File:** `apps/web/src/api/queries.ts`
+- **Problem:** Opening `/admin/stock?offerId=<unknown-or-invalid>` keeps polling `GET /api/admin/offers/:id/stock` every 2 seconds indefinitely after a terminal `400`/`404` response.
+- **Fix:**
+  - Import `ApiError` from `./client.js` in `apps/web/src/api/queries.ts`.
+  - In `useAdminOfferStockQuery`, replace `refetchInterval: 2_000` with:
+    ```ts
+    refetchInterval: (query) => {
+      const err = query.state.error;
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        return false;
+      }
+      return 2_000;
+    },
+    ```
+  - This stops futile `4xx` polling loops while still automatically recovering on transient `503`/network errors (and manual Retry still works).
+- **Regression test (`apps/web/test/admin-live-stock.test.tsx`):**
+  - Under fake timers, return `404 NOT_FOUND` for `/api/admin/offers/<id>/stock`, advance timers by `4_500` ms, and assert the stock endpoint was called **only once** (not re-polled), while the error alert + Retry button remain visible and clicking Retry triggers a second fetch.
+
+---
+
+## 3. [Minor] Escape Hatch for Out-of-Range `?page=N` Empty State in `AdminOrdersPage`
+
+- **File:** `apps/web/src/pages/admin/AdminOrdersPage.tsx`
+- **Problem:** Visiting `/admin/orders?page=2` (with no other filters) when `total <= 25` renders `"No orders found"`, hides `"Reset all filters"` (`hasFilters` is `false`), and hides `<Pagination>` (`data.total > PAGE_SIZE` is `false`), leaving no in-UI control to return to page 1.
+- **Fix:**
+  1. In the empty state (`data && data.items.length === 0`), if `page > 1`, render a `"Go to page 1"` button (calling `updateParams(() => {}, true)`) alongside or instead of `"Reset all filters"` when `hasFilters` is false.
+  2. Render `<Pagination>` when `data && (data.total > PAGE_SIZE || page > 1)` (using `total={Math.max(totalPages, 1)}` so page 1 is always reachable).
+- **Regression test (`apps/web/test/admin-orders.test.tsx`):**
+  - Render `/admin/orders?page=2` where `GET /api/admin/orders` returns `{ items: [], total: 5, page: 2, pageSize: 25 }` for `page=2` and populated items for `page=1`.
+  - Assert `"No orders found"` is shown AND clicking `"Go to page 1"` navigates back to `/admin/orders` (page 1) and renders the orders.
+
+---
+
+## Verification & Commit
+
+1. Append this prompt verbatim to `AI_LOG.md`.
+2. Run:
+   ```bash
+   pnpm typecheck && pnpm build && pnpm test && pnpm format:check
+   ```
+3. Commit with a conventional commit message (e.g., `fix(web): disable fallback offer polling on live stock, stop 4xx stock polling, and handle out-of-range orders page`). Do not squash or push.
+
+When you finish implementation, validate it with using /test-audit
+````
