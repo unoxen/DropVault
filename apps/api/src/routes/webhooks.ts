@@ -383,7 +383,11 @@ export function registerWebhookRoutes(
             event: 'gift.link_issued',
             orderId: txResult.giftLinkPostCommit.orderId,
             recipient: txResult.giftLinkPostCommit.recipientUsername,
-            claimUrl: `${config.PUBLIC_APP_URL.replace(/\/$/, '')}/gift/${txResult.giftLinkPostCommit.rawGiftToken}`,
+            ...(config.APP_ENV !== 'production'
+              ? {
+                  claimUrl: `${config.PUBLIC_APP_URL.replace(/\/$/, '')}/gift/${txResult.giftLinkPostCommit.rawGiftToken}`,
+                }
+              : {}),
           },
           'Gift claim link issued',
         );

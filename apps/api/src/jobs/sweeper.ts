@@ -30,6 +30,7 @@ export class ReservationSweeper {
   private readonly batchSize: number;
 
   private timer: NodeJS.Timeout | null = null;
+  private stopping = false;
   private inFlight: Promise<SweepResult> | null = null;
 
   constructor(options: ReservationSweeperOptions) {
@@ -59,6 +60,9 @@ export class ReservationSweeper {
       scannedCount += candidates.length;
 
       for (const { id } of candidates) {
+        if (this.stopping) {
+          break;
+        }
         const result = await withTransaction(this.pool, async (client) => {
           const lockSql =
             mode === 'scheduled'
@@ -87,7 +91,7 @@ export class ReservationSweeper {
         }
       }
 
-      if (mode === 'scheduled' || candidates.length < this.batchSize) {
+      if (this.stopping || mode === 'scheduled' || candidates.length < this.batchSize) {
         break;
       }
     }
@@ -133,6 +137,7 @@ export class ReservationSweeper {
   }
 
   start(): void {
+    this.stopping = false;
     if (this.timer) return;
     this.timer = setInterval(() => {
       void this.tick();
@@ -141,6 +146,7 @@ export class ReservationSweeper {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;

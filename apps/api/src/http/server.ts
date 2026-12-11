@@ -48,7 +48,7 @@ export function getServerWorkers(app: FastifyInstance): ServerWorkers | undefine
   return serverWorkersMap.get(app);
 }
 
-function scrubGiftUrl(url: unknown): unknown {
+function scrubGiftUrl(url: string | undefined): string | undefined {
   if (typeof url !== 'string') return url;
   return url
     .replace(/\/gift\/[^/?#]+/g, '/gift/[REDACTED]')
@@ -64,34 +64,36 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       redact: [
         'req.headers.authorization',
         'req.headers.cookie',
+        'req.headers.referer',
         'req.headers["x-test-token"]',
         'req.headers["x-api-key"]',
         'res.headers["set-cookie"]',
         '*.password',
       ],
       serializers: {
-        // Scrub raw 256-bit gift bearer tokens from HTTP access logs while keeping standard fields.
-        req(req) {
+        // Scrub raw 256-bit gift bearer tokens from HTTP access logs while matching Fastify's default fields.
+        req(req): Record<string, unknown> {
           const raw = req as {
-            method?: unknown;
-            url?: unknown;
-            host?: unknown;
-            hostname?: unknown;
-            remoteAddress?: unknown;
-            remotePort?: unknown;
-            headers?: unknown;
+            method?: string;
+            url?: string;
+            host?: string;
+            hostname?: string;
+            ip?: string;
+            remoteAddress?: string;
+            remotePort?: number;
+            socket?: { remotePort?: number };
+            headers?: Record<string, unknown>;
           };
-          const out: Record<string, unknown> = {
+          if (raw.method === undefined && raw.url === undefined) {
+            return raw.headers !== undefined ? { headers: raw.headers } : {};
+          }
+          return {
             method: raw.method,
             url: scrubGiftUrl(raw.url),
             host: raw.host ?? raw.hostname,
-            remoteAddress: raw.remoteAddress,
-            remotePort: raw.remotePort,
+            remoteAddress: raw.ip ?? raw.remoteAddress,
+            remotePort: raw.socket?.remotePort ?? raw.remotePort,
           };
-          if (raw.headers !== undefined) {
-            out.headers = raw.headers;
-          }
-          return out;
         },
       },
       ...(loggerStream
