@@ -4109,3 +4109,11 @@ Add thorough Vitest + Testing Library tests without weakening any existing asser
 
 When you finish implementation, validate it with using /test-audit 
 ````
+
+### Prompt 2
+````
+/goal 
+Address proposed fixes and add missing test cases
+
+After each fix and a new test case run /test-audit  to make sure no new issue comes up.
+````
