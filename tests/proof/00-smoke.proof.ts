@@ -19,6 +19,7 @@ describe('00-smoke', () => {
     if (parsed.success) {
       expect(parsed.data.status).toBe('ok');
       expect(parsed.data.db).toBe('up');
+      expect(parsed.data.clockOffsetMs).toBe(0);
     }
   });
 
