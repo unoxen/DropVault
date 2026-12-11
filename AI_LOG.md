@@ -4681,7 +4681,7 @@ Address the final pre-submission validation findings (1 blocker + easy low-risk 
     - Copy the full `description` frontmatter and 4 concise verification steps from `.agents/skills/verify-dropvault/SKILL.md` directly into `.claude/skills/verify-dropvault/SKILL.md` (with a 1-line note that it mirrors `.agents/skills/verify-dropvault/SKILL.md` and both invoke `./scripts/verify.sh`), so Claude Code doesn't need an extra read into `.agents/`.
     - Mention `scripts/verify.sh`'s `EXIT`/`INT`/`TERM` clock-reset trap in both skill files and in `README.md` (line 102).
     - Update `AGENTS.md` §11 (lines 93–95) to mention both `.agents/skills/verify-dropvault/SKILL.md` and `.claude/skills/verify-dropvault/SKILL.md`, and add `pnpm build` to `AGENTS.md` §9 Definition of Done (line 84).
-11. **`AI_LOG.md` (lines 130–131):** Remove the stray clipboard token `Qjsba8_HOY-skdUP3qqB2Qk` under `### Prompt 24`.
+11. **`AI_LOG.md` (lines 130–131):** Remove the stray clipboard token `[REDACTED]` under `### Prompt 24`.
 
 ## 5. High-Value Test Hardening (Easy Fixes)
 
@@ -4711,3 +4711,13 @@ Address the final pre-submission validation findings (1 blocker + easy low-risk 
 
 When you finish implementation, validate it with using /test-audit
 ````
+
+### Prompt 2
+`/test-audit` the implementation
+
+### Prompt 3
+are these risks new? Were they existed before updated made in this conversation?
+
+### Prompt 4
+Append the AI_LOG.md file following its template with prompts from this conversation. Take care of security
+
