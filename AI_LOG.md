@@ -3855,3 +3855,257 @@ Keep diffs minimal and strictly scoped to the 9 items below plus their regressio
 
 When you finish implementation, validate it with using /test-audit 
 ````
+
+
+## Conversation: DropVault Step 8 Back Office Ui
+
+### Prompt 1
+````
+/goal 
+# Step 8 Prompt — Back Office UI (`apps/web`)
+
+Implement **Step 8 (Back Office UI)** of DropVault in `/Users/admin/Projects/DropVault`, strictly following `AGENTS.md` and the approved architecture plan (`dropvault_plan.md`).
+
+> **Scope rule:** All backend admin endpoints (`POST /api/admin/offers`, `GET /api/admin/offers/:id/stock`, `GET /api/admin/orders`) and shared Zod DTOs (`packages/shared/src/index.ts`) are already implemented and tested. Keep Step 8 strictly in `apps/web` (plus `.gitignore`/`.prettierignore` cleanup if needed for `*.history.md`). Do **not** modify backend schemas, state machines, or API contracts unless a genuine bug is discovered. Do **not** build fake/non-functional UI for the proposed extra capability ("Pause drop") — it will be written up in `DECISIONS.md` in Step 9.
+
+---
+
+## 0. Preflight & Hygiene
+
+1. Read `AGENTS.md`, `apps/api/src/routes/admin.ts`, `packages/shared/src/index.ts` (Admin DTOs), `apps/web/src/App.tsx`, `apps/web/src/api/client.ts`, `apps/web/src/api/queries.ts`, and `apps/web/src/components/ui/DvBadge.tsx`.
+2. Ensure `*.history.md` does not break `pnpm format:check`: add `*.history.md` to `.gitignore` and `.prettierignore` (or remove any stray untracked `*.history.md` file from the working tree).
+
+---
+
+## 1. Typed Admin API Client & TanStack Query Hooks
+
+### `apps/web/src/api/client.ts`
+Extend `createApiClient` with the three admin endpoints, validating every response with `@dropvault/shared` Zod schemas and using `cache: 'no-store'`:
+
+- Export `type AdminOrdersParams = Partial<AdminOrdersQuery>`.
+- Add `serializeAdminOrdersQuery(params: AdminOrdersParams): string` serializing `offerId`, `status`, `paymentStatus`, `page`, `pageSize` (omitting empty/undefined values).
+- `createAdminOffer(body: CreateOfferRequest): Promise<OfferSummaryDto>`
+  - `POST /api/admin/offers`, parsed with `OfferSummaryDto`.
+- `getAdminOfferStock(offerId: string): Promise<OfferStockResponse>`
+  - `GET /api/admin/offers/${encodeURIComponent(offerId)}/stock`, parsed with `OfferStockResponse`.
+- `getAdminOrders(params?: AdminOrdersParams): Promise<AdminOrdersResponse>`
+  - `GET /api/admin/orders${qs}`, parsed with `AdminOrdersResponse`.
+
+### `apps/web/src/api/queries.ts`
+Extend `queryKeys` and hooks (following D6: `staleTime: 0` for all live stock and admin order queries):
+
+- Add query keys:
+  - `adminOfferStock: (offerId: string) => ['admin', 'offerStock', offerId] as const`
+  - `adminOrdersRoot: ['admin', 'orders'] as const`
+  - `adminOrders: (filters: AdminOrdersParams) => ['admin', 'orders', filters] as const`
+- `useCreateAdminOfferMutation()`
+  - Calls `apiClient.createAdminOffer(body)`.
+  - On success: invalidates `queryKeys.offersRoot` so both the storefront catalog and Back Office drop list immediately include the new drop.
+- `useAdminOfferStockQuery(offerId: string | null | undefined, enabled = true)`
+  - `enabled: Boolean(offerId) && enabled`, `staleTime: 0`, `refetchInterval: 2_000`.
+- `useAdminOrdersQuery(filters: AdminOrdersParams, enabled = true)`
+  - `enabled`, `staleTime: 0`, `placeholderData: keepPreviousData`.
+
+---
+
+## 2. Design System Extensions (`apps/web/src/components/ui/`)
+
+### `apps/web/src/components/ui/DvBadge.tsx`
+Extend `DvBadge` with two new typed badge kinds so all Back Office status indicators flow through the custom component layer:
+
+- `kind: 'payStatus'`, `value: PayStatus`:
+  - `pending` → `cyan` (`PENDING`)
+  - `succeeded` → `teal` (`SUCCEEDED`)
+  - `failed` → `red` (`FAILED`)
+  - `refund_pending` → `orange` (`REFUND PENDING`)
+  - `refunded` → `violet` (`REFUNDED`)
+- `kind: 'webhookResult'`, `value: WebhookEventResult`:
+  - `applied` → `teal` (`APPLIED`)
+  - `duplicate` → `gray` (`DUPLICATE`)
+  - `ignored_stale` → `yellow` (`IGNORED STALE`)
+  - `late_refund` → `orange` (`LATE REFUND`)
+  - `unknown_payment` → `red` (`UNKNOWN PAYMENT`)
+
+### `apps/web/src/components/DateTimeRangeFilter.tsx`
+Make two small, backwards-compatible enhancements so the Create Drop form can reuse the unified picker cleanly:
+
+- Add optional props `dialogLabel?: string` (default `'Opening time range'`) and `emptyLabel?: string` (default `'Any opening time'`) — keeping all existing default strings intact so existing Catalog tests stay green.
+- Keep `withinPortal={true}` so dropdowns inside `<DvCard>` (`overflow: hidden`) are never clipped.
+
+---
+
+## 3. Role-Protected Back Office Shell & Routing
+
+### Replace `AdminPlaceholderPage.tsx` with `apps/web/src/pages/admin/`
+Create a dedicated `apps/web/src/pages/admin/` directory and remove `AdminPlaceholderPage.tsx`:
+
+- `apps/web/src/pages/admin/AdminLayout.tsx`
+- `apps/web/src/pages/admin/AdminLiveStockPage.tsx`
+- `apps/web/src/pages/admin/AdminCreateDropPage.tsx`
+- `apps/web/src/pages/admin/AdminOrdersPage.tsx`
+
+### Update `apps/web/src/App.tsx`
+Mount nested routes under `/admin`:
+- `/admin` (`<AdminLayout />`):
+  - `index` → `<Navigate to="/admin/stock" replace />`
+  - `stock` → `<AdminLiveStockPage />`
+  - `drops/new` → `<AdminCreateDropPage />`
+  - `orders` → `<AdminOrdersPage />`
+  - `*` → `<Navigate to="/admin/stock" replace />`
+
+### `AdminLayout.tsx` Security & Error Guard
+1. `meQuery.isLoading` → centered `<Loader color="gold" />`.
+2. `meQuery.isError` → `<SessionErrorCard error={meQuery.error} onRetry={() => void meQuery.refetch()} />` (never redirect on transient `503`/network failures).
+3. `!meQuery.data` → `<Navigate to={`/login?next=${encodeURIComponent(location.pathname + location.search)}`} replace />`.
+4. `meQuery.data.role !== 'admin'` → render the `403 — Admin access required` card with a link back to `/` — **must return before rendering `<Outlet />`** so non-admin users trigger **zero** `/api/admin/*` requests (while the API independently enforces `403 FORBIDDEN`).
+5. When `meQuery.data.role === 'admin'`: render a clean Back Office header (`Title`: `"Back Office"`, operator identity badge, and sub-navigation tabs/links for **Live Stock** `/admin/stock`, **Create Drop** `/admin/drops/new`, and **Orders & Webhooks** `/admin/orders`) above `<Outlet />`.
+
+---
+
+## 4. View 1 — Live Stock Monitor (`AdminLiveStockPage.tsx`)
+
+Requirements from Brief §2.6 ("Live stock view per drop: available, reserved and sold, refreshing while a drop is live") and Plan D6:
+
+- **Layout:** Use Mantine `<Grid gutter="lg">` with `<Grid.Col span={{ base: 12, lg: 5 }}>` (drop selector) and `<Grid.Col span={{ base: 12, lg: 7 }}>` (live stock monitor). Never use `<SimpleGrid>` with inline `gridColumn: 'span N'`.
+- **URL sync:** Read/write `?offerId=<uuid>` via `useSearchParams()`.
+  - If `?offerId=` is absent and drops have loaded, auto-select the first item on the current page.
+  - If `?offerId=` is present (e.g., redirected after Create Drop or deep-linked from Orders), load its live stock even if that drop is not on page 1 of the drop selector list (fetch metadata via `useOfferQuery(selectedOfferId)` as a fallback when not in the current list page).
+- **Drop Selector Panel (left column):**
+  - Search input (`q`, debounced ~250ms) + `SegmentedControl` or `<Select>` state filter (`All | live | upcoming | sold_out | ended`) + paginated list (`pageSize: 12`, sorted `opens_at_desc` or selectable) via `useOffersQuery`.
+  - Each selectable row/button shows drop title, game name, `<DvBadge kind="dropState" />`, `<DvBadge kind="stockType" />`, and `available / total` count (`dv-tabular`), with clear active highlight (`aria-pressed` / `aria-current`).
+- **Live Stock Monitor Panel (right column):**
+  - Polls `useAdminOfferStockQuery(selectedOfferId)` every **2 seconds** (`staleTime: 0`).
+  - Header: offer title, game, category, `<DvBadge kind="stockType" />`, `<DvBadge kind="dropState" />`, opens/ends timestamps, and quick links:
+    - **"Inspect orders"** → `/admin/orders?offerId=${selectedOfferId}`
+    - **"View in storefront"** → `/offers/${selectedOfferId}`
+  - **KPI Grid** (`<SimpleGrid cols={{ base: 2, sm: 4 }}>`, `dv-tabular dv-mono`):
+    - **Total** (`stock.total`)
+    - **Available** (`stock.available`)
+    - **Reserved** (`stock.reserved`)
+    - **Sold** (`stock.sold`)
+  - `<DvStockMeter total={stock.total} available={stock.available} reserved={stock.reserved} sold={stock.sold} />`.
+  - **Reconciliation Panel:**
+    - When `stock.reconcile.ok === true`: teal status badge `"Reconciled"` + summary confirming counters match orders, player usage, and unit rows in a single DB snapshot, plus `"Last snapshot: <formatDateTime(stock.serverTime)>"`.
+    - When `stock.reconcile.ok === false`: `<DvAlert tone="error" title="Inventory drift detected">` listing every entry in `stock.reconcile.diffs`.
+  - Footer: `"Live polling every 2s"` indicator + manual **"Refresh now"** button (`void stockQuery.refetch()`).
+  - Error states (`404`, `503`, etc.) rendered cleanly via `<DvAlert error={stockQuery.error} />`.
+
+---
+
+## 5. View 2 — Create Drop (`AdminCreateDropPage.tsx`)
+
+Requirements from Brief §2.6 ("Create a drop: offer details, stock type and quantity, price, opening time, end time, per-player limit") and `CreateOfferRequest` in `packages/shared/src/index.ts`:
+
+- **Form fields & exact server-aligned validation:**
+  1. **Game (`gameId`):** Mantine `<Select>` populated from `useGamesQuery()` (ensure portal stays enabled — do not set `withinPortal: false`). Show loading/error state if games fail to load.
+  2. **Title (`title`):** Required `<TextInput>`, trimmed `1..160` chars.
+  3. **Description (`description`):** Optional `<Textarea>`, max `2000` chars.
+  4. **Category (`category`):** `<Select>` for `currency_pack`, `skin`, `bundle`, `battle_pass` (using `formatCategory` labels).
+  5. **Stock type (`stockType`):** `<SegmentedControl>` (`pooled` | `numbered`). Show short helper text: numbered stock pre-generates serials `#1..#N` (max `10,000`); pooled stock supports up to `100,000`.
+  6. **Total stock (`totalStock`):** `<NumberInput>` integer `>= 1`, max `10,000` when `numbered` and `100,000` when `pooled`.
+  7. **Per-player limit (`perPlayerLimit`):** `<NumberInput>` integer `1..100_000`.
+  8. **Price in USD (`priceDollars` → `priceCents`):** `<NumberInput>` with `prefix="$"`, `decimalScale={2}`, `min={0.01}`, `max={100000}` → convert cleanly to integer cents (`Math.round(priceDollars * 100)`).
+  9. **Drop window (`opensAt` / `endsAt`):**
+     - Reuse `<DateTimeRangeFilter>` (`label="Drop window (opens → ends)"`, `dialogLabel="Drop window range"`, `emptyLabel="Select opening and closing times"`).
+     - Provide 3 quick-fill preset buttons above/beside the picker so an operator can set common windows in one click:
+       - **"Live now · 24h"** (`opensAt = now - 1m`, `endsAt = now + 24h`)
+       - **"Opens in 5m · 2h"** (`opensAt = now + 5m`, `endsAt = now + 2h 5m`)
+       - **"Opens in 1h · 24h"** (`opensAt = now + 1h`, `endsAt = now + 25h`)
+     - Validate that both `opensAt` and `endsAt` are selected and `Date.parse(endsAt) > Date.parse(opensAt)`.
+- **Pre-submit validation:**
+  - Validate with `CreateOfferRequest.safeParse(payload)` (which also enforces `priceCents * Math.min(perPlayerLimit, totalStock) <= 2_147_483_647` and stock caps) and show clear inline validation error message(s) without firing a doomed request.
+- **Submission & feedback:**
+  - Submit via `useCreateAdminOfferMutation()`.
+  - Disable submit button while `isPending`.
+  - On error: render `<DvAlert error={createMutation.error} title="Failed to create drop" />` (displays `requestId`).
+  - On `201 Created`: navigate straight to `/admin/stock?offerId=${created.id}` so the operator immediately sees the new drop's live stock and reconciliation status.
+
+---
+
+## 6. View 3 — Orders & Webhook History (`AdminOrdersPage.tsx`)
+
+Requirements from Brief §2.6 ("Orders list with player, quantity or serials, time, payment status and webhook history"):
+
+- **Filter Bar (`<DvCard>`):**
+  - Read/sync `offerId`, `status`, `paymentStatus`, `page` with URL search params (`useSearchParams`) so `/admin/orders?offerId=<uuid>` works directly from Live Stock and survives refresh.
+  - **Offer filter:** `<Select clearable searchable>` populated from loaded offers (`useOffersQuery({ sort: 'opens_at_desc', page: 1, pageSize: 100 })`), plus if the active `offerId` from URL isn't in that list, include it as an explicit option/active filter badge so the filter is always visible and clearable.
+  - **Order status filter:** `<Select clearable>` (`reserved | confirmed | expired | payment_failed`).
+  - **Payment status filter:** `<Select clearable>` (`pending | succeeded | failed | refund_pending | refunded`).
+  - **Reset filters** button + **Refresh** button (`refetch()`).
+  - Changing any filter resets `page` to `1`.
+- **Orders Table (`<Table.ScrollContainer minWidth={860}>` inside `<DvCard>`):**
+  - Columns:
+    1. **Webhooks toggle:** Icon/button (`aria-expanded={isExpanded}`, `aria-label={`Toggle webhook history for order ${order.id}`}`) showing webhook count (e.g., `2`).
+    2. **Offer & Order:** Offer title (link to `/admin/stock?offerId=${order.offerId}`), short monospace order ID, created time (`formatDateTime(order.createdAt)`), and confirmed time if present.
+    3. **Player / Gift:** Buyer `displayName (@username)`. When `order.isGift`, render a clear secondary line/badge: `Gift → ${order.recipient.displayName} (@${order.recipient.username})`.
+    4. **Units & Amount:** `order.serials ? formatSerials(order.serials) : `Qty ${order.quantity}`` + `formatPrice(order.amountCents)` (`dv-tabular dv-mono`).
+    5. **Order Status:** `<DvBadge kind="orderStatus" value={order.status} />` + monospace `receiptId` (when non-null).
+    6. **Payment Status:**
+       - If `order.payment === null`: dimmed `"No checkout"`.
+       - Else `<DvBadge kind="payStatus" value={order.payment.status} />`; if `order.refundedLate`, also display a clear orange badge `"Late refund"`; if `order.payment.refundRef`, show monospace `refundRef`.
+  - **Expandable Webhook History Row:**
+    - Rendered directly beneath the order row when expanded (multiple rows can be expanded independently via `Set<string>` of expanded order IDs; clear or keep gracefully across page changes).
+    - Shows payment metadata (`Payment ID`, `Status`, `Refund Ref`, `Updated`) if `order.payment` is present.
+    - Renders a nested table of `order.webhookEvents` with columns:
+      - **Received** (`formatDateTime(ev.receivedAt)`, `dv-tabular`)
+      - **Provider Event ID** (`ev.providerEventId`, `dv-mono`)
+      - **Event Type** (`ev.eventType`, `dv-mono`)
+      - **Result** (`<DvBadge kind="webhookResult" value={ev.result} />`)
+    - If `order.webhookEvents.length === 0`: render `"No webhook events recorded yet."`
+- **Pagination & Empty/Error States:**
+  - Show `"Showing X–Y of Z orders"` + Mantine `<Pagination>` when `total > pageSize` (`pageSize: 25`).
+  - Empty state card when `items.length === 0`.
+  - `<DvAlert error={ordersQuery.error} />` on API errors.
+
+---
+
+## 7. Minor Carryover Polish (Optional, Keep Minimal)
+
+- In `apps/web/src/pages/OfferDetailPage.tsx`: inside the Reserve panel on a live offer, if `meQuery.isLoading` render a small `<Loader size="sm" color="gold" />`, and if `meQuery.isError` render an inline `<DvAlert error={meQuery.error} title="Unable to verify session" />` + Retry button instead of falling through to `"Sign in to reserve"`.
+
+---
+
+## 8. Tests (`apps/web/test/`)
+
+Add thorough Vitest + Testing Library tests without weakening any existing assertions:
+
+1. **`apps/web/test/api-client.test.ts`:**
+   - Test `createAdminOffer`, `getAdminOfferStock`, and `getAdminOrders` (including query string serialization for `offerId`, `status`, `paymentStatus`, `page`, `pageSize` and `cache: 'no-store'`).
+2. **`apps/web/test/login-and-admin.test.tsx`:**
+   - Update admin guard suite to test `AdminLayout` (replacing `AdminPlaceholderPage`):
+     - Unauthenticated user redirects to `/login?next=%2Fadmin%2Fstock` (preserving nested path + query).
+     - `/api/auth/me` returning `503` renders `SessionErrorCard` + Retry and does not redirect.
+     - Non-admin `player` sees `403 — Admin access required` and triggers **zero** requests to `/api/admin/*`.
+     - `admin` user renders the Back Office navigation and outlet.
+3. **`apps/web/test/admin-create-drop.test.tsx`:**
+   - Loads games from `GET /api/games`, validates `endsAt <= opensAt`, numbered `totalStock > 10_000`, and `priceCents * Math.min(perPlayerLimit, totalStock) > int4 max` client-side without calling `POST /api/admin/offers`.
+   - Submits a valid numbered drop using a quick window preset (or `DateTimeRangeFilter`), asserts exact JSON body sent to `POST /api/admin/offers`, and verifies navigation to `/admin/stock?offerId=<created.id>`.
+   - Surfaces `400`/`503` server error via `<DvAlert>` including `requestId`.
+4. **`apps/web/test/admin-live-stock.test.tsx`:**
+   - Lists drops, selects a drop, renders `total / available / reserved / sold`, `<DvStockMeter>`, and `"Reconciled"` badge when `reconcile.ok === true`.
+   - Renders `"Inventory drift detected"` alert with all `reconcile.diffs` when `reconcile.ok === false`.
+   - Deep-link `/admin/stock?offerId=<uuid>` for an offer not present in page 1 of `GET /api/offers` still loads and displays stock + offer details.
+5. **`apps/web/test/admin-orders.test.tsx`:**
+   - Renders orders table with buyer, gift recipient (`Gift → ...`), serials vs pooled quantity, `payment.status`, and `"Late refund"` + `refundRef` when `refundedLate === true`.
+   - Expands a row to reveal the Webhook History sub-table with `providerEventId`, `eventType`, and `result` badges (`APPLIED`, `DUPLICATE`, `IGNORED STALE`, `LATE REFUND`), and shows empty message for an order with no webhook events.
+   - Changing `status` / `paymentStatus` / `offerId` filters calls `GET /api/admin/orders` with the expected query parameters and resets `page` to `1`.
+
+---
+
+## 9. Verification & Git Hygiene
+
+1. Append this prompt verbatim to `AI_LOG.md` (per `AGENTS.md` §10).
+2. Run:
+   ```bash
+   pnpm typecheck && pnpm build && pnpm test && pnpm format:check
+   ```
+3. Verify against the running Docker stack:
+   - `docker compose up --build`
+   - `./scripts/verify.sh` (all 4 proof tests green, `clockOffsetMs(after)=0`)
+   - Quick manual check in browser:
+     - Log in as `player1` → `/admin` shows `403 — Admin access required` and Back Office nav link is hidden.
+     - Log in as `admin` → create a new numbered drop → redirected to Live Stock showing `available = total` and `"Reconciled"` → reserve/pay as `player1` in another session → watch Live Stock update on 2s poll → inspect the order and its expandable Webhook History in `/admin/orders`.
+4. Commit in clean, logical conventional commits (e.g., API/UI primitives → Back Office pages → tests → `AI_LOG.md`). Never squash or push.
+
+When you finish implementation, validate it with using /test-audit 
+````
