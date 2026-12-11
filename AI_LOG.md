@@ -193,6 +193,29 @@ The outcome should include:
 - a promt with obvious instructions to address simple or blocking issues.
 - a table with listed risks and issues that don't block the task from reviewing.
 
+### Prompt 39
+Revalidate the final repo state. This is the second round of this request. The main idea is to make sure that blockers and easy fixes in the prompt are addressed and there are no new risks or issues.
+
+The previous request:
+----
+Use next skills:
+`/adversarial-review` 
+`/test-audit` 
+`/verify-dropvault` 
+
+If you see any functional or technical blocker provide instructions to address it in the outcome prompt.
+If any not critical issue can be fixed easily add instructions to the outcome prompt.
+If you see non-blocking issues or risks that might be dangerous to fix easily. If they can be adressed without broken changes or require huge code changes or re-design - list them in the outcome table with priority and criticality rate.
+Actualize the `DECISIONS.md` file with last findings to highlight last risks and decisions from the outcome table. Items that won't be addressed in this session.
+
+The outcome should include:
+- a promt with obvious instructions to address simple or blocking issues.
+- a table with listed risks and issues that don't block the task from reviewing.
+----
+
+### Prompt 40
+Append to the `DECISIONS.md` file with recommendations from the prompt that you've provided.
+
 ## Conversation: DropVault Step 1 Bootstrap
 
 ### Prompt 1
