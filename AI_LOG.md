@@ -130,6 +130,33 @@ Create a detailed prompt for the step 7
 ### Prompt 24
 Qjsba8_HOY-skdUP3qqB2Qk
 
+### Prompt 25
+`/compact` summaraize the chat. Leave only sammary, the task attached document, and the plan
+
+### Prompt 26
+7 steps from the plan are impelemented
+`/adversarial-review` Review the current implementation
+
+### Prompt 27
+Create a detailed prompt for the step 8
+
+### Prompt 28
+8 steps from the plan are impelemented
+`/adversarial-review` Review the current implementation
+
+### Prompt 29
+Create a prompt to adress the listed issues
+
+### Prompt 30
+8 steps from the plan are impelemented
+`/adversarial-review` Review the current implementation
+
+### Prompt 31
+`/compact` summaraize this conversation. Leave only summary, the task attached document, and the plan
+
+### Prompt 32
+Create a detailed prompt for the step 9
+
 ## Conversation: DropVault Step 1 Bootstrap
 
 ### Prompt 1
@@ -2736,7 +2763,7 @@ Proof tests `01`–`04`, custom Vitest proof reporter, `scripts/verify.sh`, `.ag
 4. **Open issues / risks** for Step 6 (proof tests & verify skill).
 
 
-When you finish implementation, validate it with using /test-audit 
+When you finish implementation, validate it with using `/test-audit` 
 ````
 
 
@@ -2860,7 +2887,7 @@ git status --porcelain
 2. **Commands run**, each with pass/fail and observed output.
 3. **Deviations**, if any, with reason.
 
-When you finish implementation, validate it with using /test-audit 
+When you finish implementation, validate it with using `/test-audit` 
 ````
 
 
@@ -3688,33 +3715,27 @@ When you finish implementation, validate it with using /test-audit
 
 
 ### Prompt 2
-````
-/goal 
+`/goal`
 Address proposed fixes and add missing test cases
 
-After each fix and a new test case run /test-audit  to make sure no new issue comes up.
-````
+After each fix and a new test case run `/test-audit`  to make sure no new issue comes up.
+
 
 ### Prompt 3
-````
-/goal 
+`/goal`
 Address proposed fixes and add missing test cases
 
-After each fix and a new test case run /test-audit  to make sure no new issue comes up.
-````
+After each fix and a new test case run `/test-audit`  to make sure no new issue comes up.
+
 
 ### Prompt 4
-````
 Update AI_LOG
-````
-
-````
 
 ## Conversation: DropVault Pre-Step-8 Hardening (Adversarial Review Fixes)
 
 ### Prompt 1
 ````
- /goal 
+`/goal` 
 # Prompt — DropVault Pre-Step-8 Hardening (Adversarial Review Fixes)
 
 > Copy everything below the line into the coding agent as one prompt. It is self-contained: the agent does not need the review conversation.
@@ -3853,7 +3874,7 @@ Keep diffs minimal and strictly scoped to the 9 items below plus their regressio
    - `fix(proof): record observed stock before failing assertions in 01-no-oversell-pooled`
    - `docs(ai-log): append pre-step-8 hardening prompt`
 
-When you finish implementation, validate it with using /test-audit 
+When you finish implementation, validate it with using `/test-audit` 
 ````
 
 
@@ -3861,7 +3882,7 @@ When you finish implementation, validate it with using /test-audit
 
 ### Prompt 1
 ````
-/goal 
+`/goal` 
 # Step 8 Prompt — Back Office UI (`apps/web`)
 
 Implement **Step 8 (Back Office UI)** of DropVault in `/Users/admin/Projects/DropVault`, strictly following `AGENTS.md` and the approved architecture plan (`dropvault_plan.md`).
@@ -4107,21 +4128,18 @@ Add thorough Vitest + Testing Library tests without weakening any existing asser
      - Log in as `admin` → create a new numbered drop → redirected to Live Stock showing `available = total` and `"Reconciled"` → reserve/pay as `player1` in another session → watch Live Stock update on 2s poll → inspect the order and its expandable Webhook History in `/admin/orders`.
 4. Commit in clean, logical conventional commits (e.g., API/UI primitives → Back Office pages → tests → `AI_LOG.md`). Never squash or push.
 
-When you finish implementation, validate it with using /test-audit 
+When you finish implementation, validate it with using `/test-audit` 
 ````
 
 ### Prompt 2
-````
-/goal 
+`/goal`
 Address proposed fixes and add missing test cases
 
-After each fix and a new test case run /test-audit  to make sure no new issue comes up.
-````
-
+After each fix and a new test case run `/test-audit` to make sure no new issue comes up.
 
 ### Prompt 3
 ````
-/goal 
+/goal
 # Step 8 Fixes Prompt — Back Office Polling & Out-of-Range Pagination Hardening
 
 Apply these 3 small, focused fixes from the Step 8 adversarial review in `/Users/admin/Projects/DropVault`. Keep diffs minimal and strictly scoped to `apps/web` (plus `AI_LOG.md`).
@@ -4208,14 +4226,12 @@ Apply these 3 small, focused fixes from the Step 8 adversarial review in `/Users
    ```
 3. Commit with a conventional commit message (e.g., `fix(web): disable fallback offer polling on live stock, stop 4xx stock polling, and handle out-of-range orders page`). Do not squash or push.
 
-When you finish implementation, validate it with using /test-audit
+When you finish implementation, validate it with using `/test-audit`
 ````
 
 
 ### Prompt 4
-````
-/goal 
+`/goal` 
 Address proposed fixes and add missing test cases
 
-After each fix and a new test case run /test-audit  to make sure no new issue comes up.
-````
+After each fix and a new test case run `/test-audit` to make sure no new issue comes up.
