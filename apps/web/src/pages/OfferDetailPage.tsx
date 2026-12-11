@@ -391,6 +391,17 @@ export function OfferDetailPage() {
                       Currently sold out — units may return if active reservations expire.
                     </Text>
                   </DvAlert>
+                ) : meQuery.isLoading ? (
+                  <Center py="sm">
+                    <Loader size="sm" color="gold" />
+                  </Center>
+                ) : meQuery.isError ? (
+                  <Stack gap="sm">
+                    <DvAlert error={meQuery.error} title="Unable to verify session" />
+                    <DvButton dvVariant="secondary" onClick={() => void meQuery.refetch()}>
+                      Retry
+                    </DvButton>
+                  </Stack>
                 ) : !user ? (
                   <Stack gap="sm">
                     <Text size="sm" c="dimmed">

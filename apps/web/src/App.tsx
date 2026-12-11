@@ -4,7 +4,10 @@ import { ReactQueryDevtools } from '@tanstack/react-query-devtools';
 import { useState, type ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppShellLayout } from './components/ui/AppShellLayout.js';
-import { AdminPlaceholderPage } from './pages/AdminPlaceholderPage.js';
+import { AdminCreateDropPage } from './pages/admin/AdminCreateDropPage.js';
+import { AdminLayout } from './pages/admin/AdminLayout.js';
+import { AdminLiveStockPage } from './pages/admin/AdminLiveStockPage.js';
+import { AdminOrdersPage } from './pages/admin/AdminOrdersPage.js';
 import { CatalogPage } from './pages/CatalogPage.js';
 import { GiftClaimPage } from './pages/GiftClaimPage.js';
 import { LoginPage } from './pages/LoginPage.js';
@@ -34,7 +37,13 @@ export function AppRoutes() {
         <Route path="/orders/:id" element={<OrderDetailPage />} />
         <Route path="/gift/:token" element={<GiftClaimPage />} />
         <Route path="/login" element={<LoginPage />} />
-        <Route path="/admin/*" element={<AdminPlaceholderPage />} />
+        <Route path="/admin" element={<AdminLayout />}>
+          <Route index element={<Navigate to="/admin/stock" replace />} />
+          <Route path="stock" element={<AdminLiveStockPage />} />
+          <Route path="drops/new" element={<AdminCreateDropPage />} />
+          <Route path="orders" element={<AdminOrdersPage />} />
+          <Route path="*" element={<Navigate to="/admin/stock" replace />} />
+        </Route>
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </AppShellLayout>
