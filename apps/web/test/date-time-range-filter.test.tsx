@@ -7,6 +7,7 @@ import {
   DateTimeRangeFilter,
   type DateTimeRangeValue,
 } from '../src/components/DateTimeRangeFilter.js';
+import { DvCard } from '../src/components/ui/DvCard.js';
 import { dropVaultTheme } from '../src/theme/theme.js';
 
 function renderFilter(
@@ -152,5 +153,58 @@ describe('DateTimeRangeFilter', () => {
     const emitted = onChangeSpy.mock.calls[0]![0] as DateTimeRangeValue;
     const diffMs = Date.parse(emitted.to!) - Date.parse(emitted.from!);
     expect(diffMs).toBe(60 * 60_000);
+  });
+
+  it('portals the dialog outside DvCard so Card overflow:hidden does not clip it', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <MantineProvider theme={dropVaultTheme} forceColorScheme="dark">
+        <DvCard data-testid="filter-card">
+          <DateTimeRangeFilter value={{}} onChange={() => {}} />
+        </DvCard>
+      </MantineProvider>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /Any opening time/i }));
+
+    const card = screen.getByTestId('filter-card');
+    const dialog = screen.getByRole('dialog', { name: 'Opening time range' });
+    expect(dialog).toBeInTheDocument();
+    expect(card.contains(dialog)).toBe(false);
+  });
+
+  it('clamps fallback day to end of viewed month when picking time on the 31st before picking a day', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date(2026, 0, 31, 12, 0, 0));
+
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const onChangeSpy = vi.fn();
+
+      renderFilter({}, onChangeSpy);
+
+      await user.click(screen.getByRole('button', { name: /Any opening time/i }));
+      const dialog = screen.getByRole('dialog', { name: 'Opening time range' });
+
+      await user.click(within(dialog).getByRole('button', { name: 'Next month' }));
+      expect(within(dialog).getByText('February 2026')).toBeInTheDocument();
+
+      await user.click(within(dialog).getByRole('button', { name: 'From hour 09' }));
+
+      const fromEndpoint = within(dialog).getByRole('button', { name: /From \(start\)/i });
+      expect(fromEndpoint).toHaveTextContent('Feb 28, 09:00');
+      expect(within(dialog).getByRole('button', { name: 'February 28, 2026' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+
+      await user.click(within(dialog).getByRole('button', { name: 'Apply' }));
+      expect(onChangeSpy).toHaveBeenCalledWith({
+        from: new Date(2026, 1, 28, 9, 0, 0, 0).toISOString(),
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

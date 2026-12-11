@@ -137,12 +137,13 @@ export function DateTimeRangeFilter({
   const activeDate = activeEndpoint === 'from' ? draftFrom : draftTo;
 
   const updateActiveDate = (updater: (base: Date) => Date) => {
+    const maxDayInView = new Date(viewYear, viewMonth + 1, 0).getDate();
+    const fallbackDay = Math.min(new Date().getDate(), maxDayInView);
     if (activeEndpoint === 'from') {
-      const base = draftFrom ?? new Date(viewYear, viewMonth, new Date().getDate(), 0, 0, 0, 0);
+      const base = draftFrom ?? new Date(viewYear, viewMonth, fallbackDay, 0, 0, 0, 0);
       setDraftFrom(updater(new Date(base.getTime())));
     } else {
-      const base =
-        draftTo ?? draftFrom ?? new Date(viewYear, viewMonth, new Date().getDate(), 23, 59, 0, 0);
+      const base = draftTo ?? draftFrom ?? new Date(viewYear, viewMonth, fallbackDay, 23, 59, 0, 0);
       setDraftTo(updater(new Date(base.getTime())));
     }
   };
@@ -267,7 +268,8 @@ export function DateTimeRangeFilter({
           onChange={setOpened}
           position="bottom-start"
           shadow="xl"
-          withinPortal={false}
+          withinPortal={true}
+          zIndex={300}
           withRoles={false}
           hideDetached={false}
           transitionProps={{ duration: 0 }}

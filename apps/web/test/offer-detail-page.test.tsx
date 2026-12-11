@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AppProviders } from '../src/App.js';
+import { queryKeys } from '../src/api/queries.js';
 import { OfferDetailPage } from '../src/pages/OfferDetailPage.js';
 
 const OFFER_ID = 'aaaa1111-1111-4111-8111-111111111111';
@@ -344,5 +345,87 @@ describe('OfferDetailPage', () => {
 
     renderOfferPage();
     expect(await screen.findByText('Currently sold out')).toBeInTheDocument();
+  });
+
+  it('trims selectedSerials and shows adjustment note when unchecking gift drops maxAllowed below selection', async () => {
+    const user = userEvent.setup();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+      if (url === `/api/offers/${OFFER_ID}`) {
+        return makeJsonResponse(
+          200,
+          makeOfferDetail({
+            offer: { perPlayerLimit: 2, availableCount: 3 },
+            myUsage: { held: 0, purchased: 1, remainingLimit: 1 },
+          }),
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOfferPage();
+
+    const giftCheckbox = await screen.findByLabelText(/Buy as a gift for another player/i);
+    await user.click(giftCheckbox);
+
+    await user.click(screen.getByRole('gridcell', { name: 'Serial #2, available' }));
+    await user.click(screen.getByRole('gridcell', { name: 'Serial #3, available' }));
+    expect(screen.getByRole('button', { name: 'Reserve 2 units' })).toBeInTheDocument();
+
+    // Unchecking gift drops maxAllowed from 2 to 1 (selfRemaining=1)
+    await user.click(giftCheckbox);
+
+    expect(
+      await screen.findByText(/Selection adjusted to 1 serial\(s\) to fit remaining stock\/limit/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('gridcell', { name: 'Serial #2, selected' })).toBeInTheDocument();
+    expect(screen.getByRole('gridcell', { name: 'Serial #3, available' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reserve 1 unit' })).toBeEnabled();
+  });
+
+  it('clamps quantity to new maxAllowed when a poll reduces availableCount on pooled stock', async () => {
+    const user = userEvent.setup();
+    let offerFetchCount = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+      if (url === `/api/offers/${OFFER_ID}`) {
+        offerFetchCount += 1;
+        const availableCount = offerFetchCount === 1 ? 5 : 2;
+        return makeJsonResponse(
+          200,
+          makeOfferDetail({
+            offer: {
+              stockType: 'pooled',
+              totalStock: 10,
+              availableCount,
+              perPlayerLimit: 5,
+            },
+            units: [],
+            myUsage: { held: 0, purchased: 0, remainingLimit: 5 },
+          }),
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const { qc } = renderOfferPage();
+
+    const qtyInput = await screen.findByLabelText('Quantity');
+    await user.clear(qtyInput);
+    await user.type(qtyInput, '4');
+    expect(screen.getByRole('button', { name: 'Reserve 4 units' })).toBeEnabled();
+
+    // Simulate a 2s poll returning lower availableCount (5 -> 2)
+    await qc.invalidateQueries({ queryKey: queryKeys.offer(OFFER_ID) });
+
+    expect(
+      await screen.findByText(/Quantity adjusted to 2 to fit remaining stock and limit/i),
+    ).toBeInTheDocument();
+    expect(qtyInput).toHaveValue('2');
+    expect(screen.getByRole('button', { name: 'Reserve 2 units' })).toBeEnabled();
   });
 });
