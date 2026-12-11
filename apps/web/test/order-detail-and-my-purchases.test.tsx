@@ -374,4 +374,95 @@ describe('OrderDetailPage & MyPurchasesPage', () => {
     renderOrdersApp('/orders');
     expect(await screen.findByText('Login route')).toBeInTheDocument();
   });
+
+  it('shows SessionErrorCard with requestId and Retry instead of redirecting to /login when /api/auth/me returns 503', async () => {
+    const user = userEvent.setup();
+    let meCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        meCalls += 1;
+        if (meCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              code: 'SERVER_BUSY',
+              message: 'Session store temporarily busy',
+              requestId: 'req-orders-503',
+            }),
+            {
+              status: 503,
+              headers: { 'content-type': 'application/json', 'x-request-id': 'req-orders-503' },
+            },
+          );
+        }
+        return makeJsonResponse(200, { user: AUTH_USER });
+      }
+      if (url === '/api/orders') {
+        return makeJsonResponse(200, {
+          items: [],
+          serverTime: '2026-12-11T01:00:00.000Z',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOrdersApp('/orders');
+
+    expect(await screen.findByText('Unable to verify session')).toBeInTheDocument();
+    expect(screen.getByText('Session store temporarily busy')).toBeInTheDocument();
+    expect(screen.getByText('Request ID: req-orders-503')).toBeInTheDocument();
+    expect(screen.queryByText('Login route')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('My Purchases')).toBeInTheDocument();
+    expect(meCalls).toBe(2);
+  });
+
+  it('shows SessionErrorCard on OrderDetailPage instead of redirecting to /login on 503 /api/auth/me', async () => {
+    const user = userEvent.setup();
+    let meCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        meCalls += 1;
+        if (meCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              code: 'SERVER_BUSY',
+              message: 'Session check failed',
+              requestId: 'req-order-detail-503',
+            }),
+            {
+              status: 503,
+              headers: {
+                'content-type': 'application/json',
+                'x-request-id': 'req-order-detail-503',
+              },
+            },
+          );
+        }
+        return makeJsonResponse(200, { user: AUTH_USER });
+      }
+      if (url === `/api/orders/${ORDER_ID}`) {
+        return makeJsonResponse(200, {
+          order: makeOrder({ status: 'expired' }),
+          serverTime: '2026-12-11T01:10:00.000Z',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOrdersApp(`/orders/${ORDER_ID}`);
+
+    expect(await screen.findByText('Unable to verify session')).toBeInTheDocument();
+    expect(screen.getByText('Session check failed')).toBeInTheDocument();
+    expect(screen.getByText('Request ID: req-order-detail-503')).toBeInTheDocument();
+    expect(screen.queryByText('Login route')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Reservation expired')).toBeInTheDocument();
+    expect(meCalls).toBe(2);
+  });
 });

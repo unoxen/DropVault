@@ -90,7 +90,12 @@ describe('LoginPage', () => {
       </AppProviders>,
     );
 
-    const demoBtn = await screen.findByRole('button', { name: 'Player 1 (Aria)' });
+    const demoBtn = await screen.findByRole('button', { name: 'Player 1 (Aria Vance)' });
+    expect(screen.getByRole('button', { name: 'Player 2 (Kai Mercer)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Player 3 (Nova Lin)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Player 4 (Rook Sterling)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Player 5 (Zara Kestrel)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Admin (Vault Operator)' })).toBeInTheDocument();
     await user.click(demoBtn);
 
     expect(screen.getByLabelText(/Username/i)).toHaveValue('player1');
@@ -148,7 +153,7 @@ describe('LoginPage', () => {
       </AppProviders>,
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Player 1 (Aria)' }));
+    await user.click(await screen.findByRole('button', { name: 'Player 1 (Aria Vance)' }));
     await user.click(screen.getByRole('button', { name: 'Sign in' }));
 
     await waitFor(() => {
@@ -221,5 +226,58 @@ describe('AdminPlaceholderPage', () => {
 
     expect(await screen.findByText('Back Office')).toBeInTheDocument();
     expect(screen.getByText(/Back office UI is implemented in Step 8/i)).toBeInTheDocument();
+  });
+
+  it('shows SessionErrorCard with Retry instead of redirecting to /login when /api/auth/me returns 503', async () => {
+    const user = userEvent.setup();
+    let meCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        meCalls += 1;
+        if (meCalls === 1) {
+          return makeJsonResponse(
+            503,
+            {
+              code: 'SERVER_BUSY',
+              message: 'Database pool busy',
+              requestId: 'req-admin-503',
+            },
+            'req-admin-503',
+          );
+        }
+        return makeJsonResponse(200, {
+          user: {
+            id: '00000000-0000-4000-8000-000000000001',
+            username: 'admin',
+            displayName: 'Vault Operator',
+            role: 'admin',
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <AppProviders queryClient={qc}>
+        <MemoryRouter initialEntries={['/admin']}>
+          <Routes>
+            <Route path="/admin/*" element={<AdminPlaceholderPage />} />
+            <Route path="/login" element={<PathProbe label="login-redirect" />} />
+          </Routes>
+        </MemoryRouter>
+      </AppProviders>,
+    );
+
+    expect(await screen.findByText('Unable to verify session')).toBeInTheDocument();
+    expect(screen.getByText('Database pool busy')).toBeInTheDocument();
+    expect(screen.getByText('Request ID: req-admin-503')).toBeInTheDocument();
+    expect(screen.queryByTestId('login-redirect')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Back Office')).toBeInTheDocument();
+    expect(meCalls).toBe(2);
   });
 });

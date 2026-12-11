@@ -21,6 +21,7 @@ import {
   DvCard,
   DvCountdown,
   DvQrCode,
+  SessionErrorCard,
   formatDateTime,
   formatPrice,
   formatSerials,
@@ -46,6 +47,10 @@ export function OrderDetailPage() {
         <Loader color="gold" />
       </Center>
     );
+  }
+
+  if (meQuery.isError) {
+    return <SessionErrorCard error={meQuery.error} onRetry={() => void meQuery.refetch()} />;
   }
 
   if (!meQuery.data) {

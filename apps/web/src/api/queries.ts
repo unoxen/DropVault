@@ -90,7 +90,7 @@ export function useReceiptQuery(receiptId: string | null | undefined) {
     queryKey: queryKeys.receipt(receiptId ?? ''),
     queryFn: () => apiClient.getReceipt(receiptId!),
     enabled: Boolean(receiptId),
-    staleTime: 60_000,
+    staleTime: 0,
   });
 }
 

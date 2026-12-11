@@ -1,5 +1,5 @@
 import { Center, CopyButton, Divider, Group, Loader, Stack, Text, Title } from '@mantine/core';
-import { ErrorCode } from '@dropvault/shared';
+import { ErrorCode, type AuthUser } from '@dropvault/shared';
 import { Check, Copy, Gift } from 'lucide-react';
 import { Link, Navigate, useParams } from 'react-router-dom';
 import { ApiError } from '../api/client.js';
@@ -9,6 +9,7 @@ import {
   DvButton,
   DvCard,
   DvQrCode,
+  SessionErrorCard,
   formatDateTime,
   formatSerials,
 } from '../components/ui/index.js';
@@ -16,7 +17,6 @@ import {
 export function GiftClaimPage() {
   const { token } = useParams<{ token: string }>();
   const meQuery = useMeQuery();
-  const claimMutation = useClaimGiftMutation();
 
   if (meQuery.isLoading) {
     return (
@@ -26,10 +26,20 @@ export function GiftClaimPage() {
     );
   }
 
+  if (meQuery.isError) {
+    return <SessionErrorCard error={meQuery.error} onRetry={() => void meQuery.refetch()} />;
+  }
+
   if (!meQuery.data) {
     const nextPath = `/gift/${token ?? ''}`;
     return <Navigate to={`/login?next=${encodeURIComponent(nextPath)}`} replace />;
   }
+
+  return <GiftClaimView key={token ?? ''} token={token} user={meQuery.data} />;
+}
+
+function GiftClaimView({ token, user }: { token: string | undefined; user: AuthUser }) {
+  const claimMutation = useClaimGiftMutation();
 
   const handleOpenGift = () => {
     if (!token || claimMutation.isPending) return;
@@ -125,8 +135,8 @@ export function GiftClaimPage() {
               You received a DropVault gift
             </Title>
             <Text size="sm" c="dimmed">
-              Signed in as <strong>{meQuery.data.displayName}</strong> (@{meQuery.data.username}).
-              Click below to open your gift and reveal your receipt.
+              Signed in as <strong>{user.displayName}</strong> (@{user.username}). Click below to
+              open your gift and reveal your receipt.
             </Text>
             <DvButton
               size="md"

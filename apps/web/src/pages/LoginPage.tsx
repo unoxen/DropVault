@@ -30,12 +30,12 @@ export function isSafeNextPath(next: string | null): string {
 }
 
 const DEMO_ACCOUNTS = [
-  { username: 'player1', password: 'player1234', label: 'Player 1 (Aria)' },
-  { username: 'player2', password: 'player1234', label: 'Player 2 (Bram)' },
-  { username: 'player3', password: 'player1234', label: 'Player 3 (Cora)' },
-  { username: 'player4', password: 'player1234', label: 'Player 4 (Dax)' },
-  { username: 'player5', password: 'player1234', label: 'Player 5 (Eryn)' },
-  { username: 'admin', password: 'admin1234', label: 'Admin (Operator)' },
+  { username: 'player1', password: 'player1234', label: 'Player 1 (Aria Vance)' },
+  { username: 'player2', password: 'player1234', label: 'Player 2 (Kai Mercer)' },
+  { username: 'player3', password: 'player1234', label: 'Player 3 (Nova Lin)' },
+  { username: 'player4', password: 'player1234', label: 'Player 4 (Rook Sterling)' },
+  { username: 'player5', password: 'player1234', label: 'Player 5 (Zara Kestrel)' },
+  { username: 'admin', password: 'admin1234', label: 'Admin (Vault Operator)' },
 ] as const;
 
 export function LoginPage() {

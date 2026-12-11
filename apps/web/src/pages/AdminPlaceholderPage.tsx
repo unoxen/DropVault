@@ -2,7 +2,7 @@ import { Center, Loader, Stack, Text, Title } from '@mantine/core';
 import { Shield } from 'lucide-react';
 import { Link, Navigate } from 'react-router-dom';
 import { useMeQuery } from '../api/queries.js';
-import { DvAlert, DvButton, DvCard } from '../components/ui/index.js';
+import { DvAlert, DvButton, DvCard, SessionErrorCard } from '../components/ui/index.js';
 
 export function AdminPlaceholderPage() {
   const meQuery = useMeQuery();
@@ -13,6 +13,10 @@ export function AdminPlaceholderPage() {
         <Loader color="gold" />
       </Center>
     );
+  }
+
+  if (meQuery.isError) {
+    return <SessionErrorCard error={meQuery.error} onRetry={() => void meQuery.refetch()} />;
   }
 
   if (!meQuery.data) {

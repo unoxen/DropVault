@@ -2,7 +2,7 @@ import { QueryClient } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { StrictMode } from 'react';
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AppProviders } from '../src/App.js';
 import { GiftClaimPage } from '../src/pages/GiftClaimPage.js';
@@ -237,5 +237,113 @@ describe('GiftClaimPage', () => {
 
     resolveClaim(makeJsonResponse(200, CLAIM_SUCCESS_RESPONSE));
     expect(await screen.findByText('Gift unlocked!')).toBeInTheDocument();
+  });
+
+  it('resets claimMutation state when navigating to a new :token without auto-claiming', async () => {
+    const user = userEvent.setup();
+    const claimedTokens: string[] = [];
+
+    function GiftRouteWithNav() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <GiftClaimPage />
+          <button type="button" onClick={() => navigate('/gift/token-b')}>
+            Next gift
+          </button>
+        </>
+      );
+    }
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        return makeJsonResponse(200, { user: AUTH_USER });
+      }
+      if (url === '/api/gifts/claim') {
+        const body = JSON.parse(String(init?.body)) as { token: string };
+        claimedTokens.push(body.token);
+        if (body.token === 'token-a') {
+          return makeJsonResponse(404, {
+            code: 'GIFT_LINK_INVALID',
+            message: 'Gift link is invalid or expired',
+            requestId: 'req-tok-a-404',
+          });
+        }
+        return makeJsonResponse(200, CLAIM_SUCCESS_RESPONSE);
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <AppProviders queryClient={qc}>
+        <MemoryRouter initialEntries={['/gift/token-a']}>
+          <Routes>
+            <Route path="/gift/:token" element={<GiftRouteWithNav />} />
+            <Route path="/login" element={<LoginRouteProbe />} />
+            <Route path="/orders" element={<div>My purchases page</div>} />
+          </Routes>
+        </MemoryRouter>
+      </AppProviders>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Open gift' }));
+    expect(
+      await screen.findByText(/invalid, expired, or belongs to a different account/i),
+    ).toBeInTheDocument();
+    expect(claimedTokens).toEqual(['token-a']);
+
+    await user.click(screen.getByRole('button', { name: 'Next gift' }));
+
+    const freshOpenBtn = await screen.findByRole('button', { name: 'Open gift' });
+    expect(freshOpenBtn).toBeEnabled();
+    expect(
+      screen.queryByText(/invalid, expired, or belongs to a different account/i),
+    ).not.toBeInTheDocument();
+    expect(claimedTokens).toEqual(['token-a']);
+
+    await user.click(freshOpenBtn);
+    expect(await screen.findByText('Gift unlocked!')).toBeInTheDocument();
+    expect(claimedTokens).toEqual(['token-a', 'token-b']);
+  });
+
+  it('shows SessionErrorCard with Retry instead of redirecting to /login on 503 /api/auth/me', async () => {
+    const user = userEvent.setup();
+    let meCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        meCalls += 1;
+        if (meCalls === 1) {
+          return makeJsonResponse(
+            503,
+            {
+              code: 'SERVER_BUSY',
+              message: 'Service temporarily unavailable',
+              requestId: 'req-gift-me-503',
+            },
+            'req-gift-me-503',
+          );
+        }
+        return makeJsonResponse(200, { user: AUTH_USER });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderGiftRoute('/gift/tok-503');
+
+    expect(await screen.findByText('Unable to verify session')).toBeInTheDocument();
+    expect(screen.getByText('Service temporarily unavailable')).toBeInTheDocument();
+    expect(screen.getByText('Request ID: req-gift-me-503')).toBeInTheDocument();
+    expect(screen.queryByTestId('login-target')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('button', { name: 'Open gift' })).toBeInTheDocument();
+    expect(meCalls).toBe(2);
   });
 });

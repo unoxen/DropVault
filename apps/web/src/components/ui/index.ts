@@ -13,3 +13,4 @@ export {
 } from './DvFormat.js';
 export { DvQrCode, type DvQrCodeProps } from './DvQrCode.js';
 export { DvStockMeter, type DvStockMeterProps } from './DvStockMeter.js';
+export { SessionErrorCard, type SessionErrorCardProps } from './SessionErrorCard.js';
