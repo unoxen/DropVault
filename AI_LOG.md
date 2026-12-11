@@ -4235,3 +4235,354 @@ When you finish implementation, validate it with using `/test-audit`
 Address proposed fixes and add missing test cases
 
 After each fix and a new test case run `/test-audit` to make sure no new issue comes up.
+
+
+## Conversation: DropVault Step 9 Final Docs And Clean-Room Verification
+
+### Prompt 1
+````
+/goal 
+# Prompt — DropVault Step 9: Final Docs (`README.md`, `DECISIONS.md`, `AI_LOG.md`) & Clean-Room Verification
+
+> Copy everything below the line into the coding agent as one prompt. It is self-contained and strictly grounded in the current DropVault codebase (`main` @ `d05ae4b`).
+
+---
+
+You are implementing **Step 9 (final documentation & clean-room submission verification)** of **DropVault** in `/Users/admin/Projects/DropVault`. Steps 1–8 (workspace, Postgres schema + seed, API core, inventory/webhook/gift/admin endpoints, mock payment provider, deterministic proof tests + verify skills, player React UI, and Back Office UI) are implemented, tested, and committed on `main`. Read `AGENTS.md` first and follow every rule in it.
+
+Your job in this step is to:
+1. Complete **`README.md`** for a reviewer starting from a clean machine.
+2. Create **`DECISIONS.md`** covering all 7 architectural decisions, all written Engineering KPIs (Caching, Latency, Security, Scale, Own KPI), the Failure-Modes Register (F1–F12), the proposed **"Pause Drop"** back-office capability, and the **AI Workflow** section with real, commit-backed examples where AI was wrong and how it was caught.
+3. Sync **`AGENTS.md`** (add `DECISIONS.md` and `scripts/verify.sh` to the Repo Map) and **`AI_LOG.md`** (append this prompt verbatim).
+4. Execute **clean-room build, proof-test, static, and repo-hygiene verification** and report real measured outputs (including cold Docker build time).
+
+---
+
+## 0. Ground Rules for This Step
+
+- **Docs & verification only.** Do **not** modify application code, SQL migrations, or tests unless clean-room verification exposes a genuine bug (if one appears, stop and report it before making invasive changes).
+- **Verify every claim against actual code.** Read the referenced source files before citing file paths, SQL behavior, headers, config defaults, test names, or commit SHAs. Never invent or approximate implementation details — reviewers will question every written claim live against the code.
+- **Keep writing crisp, concrete, and engineering-dense.** No marketing fluff, no filler paragraphs. Use tables, short bullets, and Mermaid diagrams where they add clarity.
+- **Format compliance.** All modified/created Markdown files must pass `pnpm format:check` (Prettier).
+- **Real commit history.** Make clean conventional commits as listed in §6. Do not squash; do not push.
+
+---
+
+## 1. Update `README.md`
+
+Replace the minimal Step 1 `README.md` with the final reviewer-ready README. Keep it concise (~150–220 lines) and verify every command, URL, port, and credential against `compose.yaml`, `.env.example`, `scripts/bootstrap.sh`, `scripts/verify.sh`, and `apps/api/src/db/seed.ts`.
+
+Required sections:
+
+1. **Overview & Architecture:**
+   - What DropVault does: limited-drop store for in-game offers with pooled and numbered (`#1..#N`) stock, short-lived reservations (`RESERVATION_TTL_SECONDS`, default `420s`), webhook-confirmed payments via an interactive mock provider, one-time expiring gift claim links, and a role-protected Back Office.
+   - Core architectural principle: **PostgreSQL 16 is the single source of truth** (no server cache in v1); every inventory/order/payment state transition is a conditional `UPDATE`/upsert guarded by expected from-state under `READ COMMITTED`, backed by DB `CHECK` constraints.
+   - Compact service/port summary table (`api` + built SPA on `http://localhost:8080`, `payments-mock` on `http://localhost:4000`, `postgres` on `127.0.0.1:5432`, `proof-tests` under `--profile test` hitting `http://api:3000` directly).
+   - Brief repository layout pointing to `packages/shared`, `apps/api`, `apps/payments-mock`, `apps/web`, `tests/proof`, `db/migrations`, `DECISIONS.md`, `AGENTS.md`, `CLAUDE.md`, `AI_LOG.md`.
+
+2. **Quick Start (2 Commands, Clean Machine < 10 min):**
+   ```bash
+   ./scripts/bootstrap.sh
+   docker compose up --build
+   ```
+   - Explain briefly what each command does:
+     - `./scripts/bootstrap.sh` checks Docker + Compose v2 and creates `.env` (mode `600`, git-ignored) from `.env.example` with 4 independent 32-byte random secrets (`POSTGRES_PASSWORD`, `WEBHOOK_SECRET`, `PROVIDER_API_KEY`, `TEST_CONTROL_TOKEN`). Re-running it keeps `.env` unless `--force` is passed.
+     - `docker compose up --build` builds one shared multi-stage image (`dropvault:local`), starts Postgres 16, runs SQL migrations automatically at API boot under `pg_advisory_lock`, seeds the DB if empty, and starts `api` (`http://localhost:8080`) and `payments-mock` (`http://localhost:4000`).
+   - Mention `GET http://localhost:8080/api/health` (`status: "ok"`, `db: "up"`, `clockOffsetMs: 0`).
+
+3. **Seeded Data & Test Accounts:**
+   - Exact seeded accounts table (verified against `apps/api/src/db/seed.ts`):
+     - `admin` / `admin1234` — **Vault Operator** (`admin`)
+     - `player1` / `player1234` — **Aria Vance** (`player`)
+     - `player2` / `player1234` — **Kai Mercer** (`player`)
+     - `player3` / `player1234` — **Nova Lin** (`player`)
+     - `player4` / `player1234` — **Rook Sterling** (`player`)
+     - `player5` / `player1234` — **Zara Kestrel** (`player`)
+   - Note what the relative-time seed creates: **3 games** (`Aether Rift`, `Iron Horizon`, `Neon Drifters`), **150 offers** across all 4 categories and all 4 derived drop states (`upcoming`, `live`, `sold_out`, `ended`) — including **2 featured drops opening at `+5m` and `+15m`** from seed time, plus consistent purchase/payment/usage history for `sold_out` offers so reconciliation passes with zero drift.
+   - Re-seed command (regenerates fresh relative-time windows; refused when `APP_ENV=production`):
+     ```bash
+     docker compose exec api node apps/api/dist/seed.js --reset
+     # or on host:
+     pnpm seed -- --reset
+     ```
+
+4. **Using Gift Links (Log Delivery):**
+   - When a gift order is confirmed by webhook, the API logs one structured JSON line after commit with `event: "gift.link_issued"`.
+   - Exact command to extract the claim link:
+     ```bash
+     docker compose logs api | grep gift.link_issued
+     ```
+   - Explain the claim flow: recipient must log in (`?next=/gift/<token>` preserves the token across login) and click **Open gift**. A wrong logged-in user gets `404 GIFT_LINK_INVALID` without consuming the token; the rightful recipient reopening an already-claimed link gets `409 ALREADY_CLAIMED`.
+
+5. **Running Proof Tests & Verify Skill:**
+   - Command:
+     ```bash
+     ./scripts/verify.sh
+     ```
+     (Runs `docker compose --profile test run --rm --no-deps proof-tests` sequentially `00`→`04` and prints the pass/fail table with stock numbers.)
+   - Multi-run flakiness check:
+     ```bash
+     PROOF_REPEAT=5 ./scripts/verify.sh
+     ```
+   - Mention the verify skill entry points: `.agents/skills/verify-dropvault/SKILL.md` (primary) and `.claude/skills/verify-dropvault/SKILL.md` (reference), both invoking `./scripts/verify.sh`.
+   - **Important operational warning (from plan):** Run `./scripts/verify.sh` **when nobody is actively demoing the store**. Proof Test #4 advances the in-memory `ControllableClock` by `TTL + 1s` for ~1 second and resets it to `0` in `afterAll` (and `globalSetup`). While advanced, the 1-second reservation sweeper can expire active manual reservations early (and any real payment landing during that window would be auto-refunded). After `verify.sh` completes, confirm `clockOffsetMs` is `0` on `GET http://localhost:8080/api/health`.
+
+6. **Local Development & Debugging:**
+   - Host dev workflow:
+     ```bash
+     docker compose up -d postgres
+     pnpm dev
+     ```
+     - API: `http://localhost:3000` (Node inspector `:9229`)
+     - Payments mock: `http://localhost:4000` (Node inspector `:9230`)
+     - Web (Vite dev server with `/api` proxy): `http://localhost:5173`
+   - Quality gate commands: `pnpm typecheck`, `pnpm build`, `pnpm test`, `pnpm format:check`.
+   - Debugging highlights: `.vscode/launch.json` (4 configs: Launch API, Launch Mock, Attach API `:9229`, Debug proof tests), structured `pino` JSON logs with `x-request-id` correlation (echoed on every response and error body `{ code, message, requestId }`), Postgres slow-query/lock-wait flags (`log_lock_waits=on`, `deadlock_timeout=1s`, `log_min_duration_statement=100`), Back Office live reconciliation badge, and mock provider delivery log on `/pay`.
+
+7. **What Was Cut / Out of Scope for v1 (and Why):**
+   - Concise bullet list with clear rationale (pointing to `DECISIONS.md` for details):
+     - **No server-side cache / Redis** — Postgres is the sole source of truth for correctness and simplicity; caching & scale design is written up in `DECISIONS.md`.
+     - **No email server / Mailpit** — gift claim links are logged (`gift.link_issued`) to keep setup at 2 commands and minimal containers; recipient login is required to claim.
+     - **No extra infrastructure containers (`nginx`, `dbmate`, `compose.dev.yaml`, `pg_stat_statements`)** — API serves the built SPA via `@fastify/static` (same-origin, no CORS, no proxy connection cap), runs SQL migrations at boot under `pg_advisory_lock`, and host `pnpm dev` handles hot-reload/debugging cleanly.
+     - **No player registration / password reset** — seeded accounts satisfy the demo scope.
+     - **No "Pause Drop" implementation** — specified as the proposed Back Office capability in `DECISIONS.md` (no fake/stubbed UI).
+     - **No gift link re-send or gift-hold rate limiting** — raw tokens are never stored (only sha256 hash); gift-hold griefing mitigations are documented in `DECISIONS.md` (F4).
+     - **No manual admin refund button / multi-currency / i18n / cloud deployment** — explicitly out of scope or deferred in favor of rock-solid inventory, webhook, and expiry correctness.
+
+---
+
+## 2. Create `DECISIONS.md`
+
+Create `/Users/admin/Projects/DropVault/DECISIONS.md`. Before writing, inspect the cited source files (`db/migrations/0001_init.sql`, `apps/api/src/services/inventory.ts`, `apps/api/src/routes/webhooks.ts`, `apps/api/src/payments/state-machine.ts`, `apps/api/src/payments/signing.ts`, `apps/api/src/jobs/sweeper.ts`, `apps/api/src/jobs/refunds.ts`, `apps/api/src/clock.ts`, `apps/api/src/db/pool.ts`, `apps/api/src/auth/password.ts`, `apps/api/src/routes/auth.ts`, `apps/api/src/routes/catalog.ts`, `apps/api/src/routes/orders.ts`, `apps/api/src/routes/admin.ts`, `apps/api/src/http/server.ts`, `apps/web/src/api/queries.ts`) so every single detail matches the code.
+
+Required structure:
+
+### Part 1 — The 7 Architectural Decisions (Brief §4)
+For **each** of D1–D7, explicitly include **Options considered**, **Choice**, **How it works in DropVault** (with exact file references), and **Trade-off accepted**:
+
+1. **D1 — Inventory Model (`mix`):**
+   - Pooled = counters on `offers` (`available_count`, `reserved_count`, `sold_count`, `total_stock`) + `orders` as reservation ledger.
+   - Numbered = one row per unit in `units (offer_id, serial)` (`available | reserved | sold`, `order_id`) + the same counter triple on `offers` updated in the same transaction.
+   - Shared `CHECK (available_count + reserved_count + sold_count = total_stock)` and `CHECK ((status = 'available') = (order_id IS NULL))` backstops.
+   - Trade-off: hot-row serialization on pooled `offers` row (~500–1,000 reserves/s per drop); numbered losers fail at `units` lock without touching `offers`.
+
+2. **D2 — Concurrency Control (`atomic conditional updates / implicit row locks under READ COMMITTED`):**
+   - Pooled: single conditional `UPDATE offers ... WHERE id=$1 AND available_count >= $q AND opens_at <= $now AND $now < ends_at` relying on Postgres `EvalPlanQual` re-check after lock wait.
+   - Numbered: explicit serials locked in ascending order (`ORDER BY serial FOR UPDATE`, all-or-nothing rollback if fewer rows); "any available" via `ORDER BY serial LIMIT $q FOR UPDATE SKIP LOCKED`.
+   - Per-player limit: single-statement upsert into `player_offer_usage` with guarded `ON CONFLICT DO UPDATE ... WHERE held + purchased + EXCLUDED.held <= (SELECT per_player_limit FROM offers WHERE id = $1)` — safe even for a first-time player firing 20 parallel requests; charged to `recipient_id`.
+   - Idempotency: required `Idempotency-Key` UUID header on reserve (`UNIQUE (buyer_id, idempotency_key)`); idempotent checkout via `INSERT INTO payments ... ON CONFLICT (order_id) DO NOTHING`.
+   - **Global lock order:** `payment → order → usage → units → offer` (ascending serial order within `units`).
+   - **No external I/O while holding a pooled connection / inside a transaction** (prevents pool deadlock between checkout/refund and inbound webhook).
+   - Pool & timeout policy: `DB_POOL_MAX=20`, `connectionTimeoutMillis=10_000`, `lock_timeout=3000`, `statement_timeout=5000`, `idle_in_transaction_session_timeout=10000`; `55P03`/`57014`/acquire timeout → `503 SERVER_BUSY` + `Retry-After: 1`.
+
+3. **D3 — Reservation State & Expiry (`Postgres ledger + 1s sweeper + write-time expiry guard`):**
+   - Reservation lives in `orders` (`status='reserved'`, immutable `expires_at = now + RESERVATION_TTL_SECONDS`). No extend endpoint.
+   - Single-flight 1s `ReservationSweeper` (`batchSize=200`, `FOR UPDATE SKIP LOCKED`) sharing `releaseOrder()` with payment failure; `sweepNow()` awaits any in-flight tick, then runs a fresh pass with fresh `clock.now()` and `FOR UPDATE` (no `SKIP LOCKED`) so Test #4 is deterministic.
+   - Correctness does not depend on sweeper cadence: checkout and webhook confirmation enforce `status='reserved' AND expires_at > $now`.
+   - Injected `Clock` interface (`SystemClock` vs `ControllableClock` when `TEST_CONTROLS=true`; refused when `APP_ENV=production`); `clock.now()` read once per unit of work; never SQL `now()` / `Date.now()` in domain logic. Explain clock reset safety and demo warning.
+
+4. **D4 — Webhook Handling (`HMAC signature → append-only webhook_events → state machine under payment row lock`):**
+   - Raw-body HMAC-SHA256 verification on `X-Signature: t=<unix>,v1=<hex>`, `timingSafeEqual`, real wall-clock skew ≤ 5 min; invalid → `401`, no DB write.
+   - Append-only `webhook_events` audit log (`applied | duplicate | ignored_stale | late_refund | unknown_payment`).
+   - Row lock `SELECT ... FROM payments WHERE id = $1 FOR UPDATE`, pure transition function `nextPaymentState(current, event)`, conditional `UPDATE`, always `200` ack for valid signatures.
+   - Include the Mermaid `stateDiagram-v2` payment state machine.
+
+5. **D5 — Late Payment (`never oversell, always auto-refund`):**
+   - If `succeeded` arrives after reservation expired (or after `failed`), payment transitions to `refund_pending`, order stays `expired`, no stock moves.
+   - Post-commit `RefundWorker` calls `POST /refunds` on payments-mock using `payment.id` as idempotency key until `refunded`.
+   - Viewer-shaped visibility: buyer sees late-refunded gift in My Purchases (`refunded (late)`, no receipt QR); recipient never sees unconfirmed/late-refunded gifts; Back Office shows `refunded` + `Late refund` badge + `refundRef` + full webhook history.
+   - Trade-off & future option (30s post-expiry grace window before releasing stock).
+
+6. **D6 — Caching (`no server cache in v1`):**
+   - Exact implemented headers & client caching table (verified against `server.ts`, `catalog.ts`, `queries.ts`):
+     - Built hashed `assets/*`: `Cache-Control: public, max-age=31536000, immutable`
+     - `index.html` / SPA fallback: `Cache-Control: no-cache`
+     - `GET /api/games`: `Cache-Control: public, max-age=300` (and TanStack Query `staleTime: 5 min`)
+     - All other `/api/*` and `/__test/*`: `Cache-Control: no-store`
+     - Client TanStack Query: catalog `staleTime: 5_000` (`keepPreviousData`); offer detail & admin stock `staleTime: 0` + 2s poll (`AdminLiveStockPage` stops polling on terminal `4xx` and does not poll fallback full offer payload); order status 1s poll while `reserved`/`pending`/`refund_pending`; `/me`, `/orders`, `/receipts` `staleTime: 0`.
+   - **Never cached:** reserve/checkout responses, any stock figure used to decide a sale, orders, payments, My Purchases, receipts, gift claims, admin endpoints, authenticated responses.
+   - Future caching design: 1–2s CDN micro-cache on anonymous `GET /api/offers` (normalized query string key, TTL-only invalidation — never event-based due to high write churn; write path always hits Postgres).
+
+7. **D7 — Data Store & Consistency Guarantees (`single PostgreSQL 16 primary`):**
+   - ACID, `synchronous_commit=on`, `READ COMMITTED` + EvalPlanQual, ordered `FOR UPDATE [SKIP LOCKED]`, DB `CHECK`/`UNIQUE`/`PK` invariants, read-your-writes (no read replicas in v1). Sessions also in Postgres.
+
+---
+
+### Part 2 — Engineering KPIs (Brief §3)
+
+1. **KPI Overview Table:** Include all 4 proven automated KPIs (`01`–`04`), Time to first run (`< 10 min`), and the 5 written KPIs below.
+2. **Caching (Written KPI):** Concise summary of what would be cached, exact cache key format, invalidation strategy, and what is never cached (tightly aligned with D6).
+3. **Latency (Written KPI):**
+   - Concrete targets (e.g., Catalog `GET /api/offers`: p50 `< 25 ms`, p95 `< 80 ms`, p99 `< 180 ms`; Reserve `POST /api/offers/:id/reserve`: p50 `< 30 ms`, p95 `< 100 ms`, p99 `< 250 ms` under normal load, bounded by `lock_timeout=3s` / `statement_timeout=5s` → `503 SERVER_BUSY` under extreme hot-row contention).
+   - What threatens each target in this codebase:
+     - Catalog: `ILIKE '%...%'` full scans on `title`/`description` without `pg_trgm` GIN index, polling amplification from thousands of browsers, large `units` payload on `GET /api/offers/:id` for 10k-serial drops.
+     - Reserve: hot-row lock queue on a single pooled `offers` row, connection pool queuing (`max: 20`), concurrent sweeper batches touching overlapping offers, lock/statement timeouts under burst load.
+4. **Security (Brief §3.1 — Code + Written KPI):**
+   - **Implemented in v1** (every item verified in code):
+     - Password hashing: `node:crypto` `scrypt` (`N=16384, r=8, p=1, keylen=64, 16-byte salt`), cost-parameter DoS bounds on verify, `timingSafeEqual`, dummy scrypt hash on unknown username to reduce timing leaks (`apps/api/src/auth/password.ts`, `routes/auth.ts`).
+     - Sessions & cookies: 32-byte random opaque token stored as SHA-256 hash in `sessions`; `dv_session` cookie set `HttpOnly`, `SameSite=Lax`, `Secure` when `PUBLIC_APP_URL` is `https://`; session rotated on login.
+     - Server-side authorization & anti-enumeration: `requireRole('admin')` on all `/api/admin/*`; player orders/receipts scoped to viewer (`buyer_id` / confirmed `recipient_id`), returning `404` (never `403`) on unauthorized order/receipt IDs.
+     - Unguessable IDs & tokens: receipt IDs `'rcpt_' + base64url(16 random bytes)` (128-bit entropy); gift claim tokens 32 random bytes (256-bit entropy), SHA-256 hashed at rest, expiring, single-use, recipient-bound inside the atomic `UPDATE ... WHERE`, plus `Referrer-Policy: no-referrer` on `/gift/*` HTTP fallback and `<meta>`.
+     - Webhook & checkout integrity: HMAC-SHA256 over raw body (`X-Signature`), `timingSafeEqual`, 5-minute real wall-clock skew; signed checkout redirect URLs; `X-API-Key` on provider refund/simulate endpoints.
+     - Config, validation & logging hygiene: strict Zod request + startup env schemas (`TEST_CONTROLS=true` refused under `APP_ENV=production`), pino redaction (`authorization`, `cookie`, `x-test-token`, `x-api-key`, `set-cookie`, `*.password`), zero secrets committed (`.env` git-ignored, generated by `bootstrap.sh`).
+   - **Before production (what we would add):**
+     - Enforce HTTPS/TLS termination + HSTS + unconditional `Secure` cookies; explicit CSRF token or strict `Origin`/`Sec-Fetch-Site` validation on state-changing routes.
+     - Multi-layer rate limiting (per-IP, per-account, per-offer) and bot protection / proof-of-work or CAPTCHA challenge at drop opening (including gift-hold griefing controls — F4).
+     - Replace gift-link log lines with an authenticated transactional email/notification provider so raw claim tokens never appear in logs.
+     - Move secrets to AWS Secrets Manager / KMS with automated rotation; harden container image (multi-stage prod target without `devDependencies`, read-only rootfs, minimal capabilities).
+     - Strict CSP headers, `pg_trgm` / query cost caps, account lockout / brute-force throttling on `/api/auth/login`, and immutable security audit logs.
+5. **Scale (Brief §3.2 — ~Half a Page, Written Only):**
+   - Scenario: **300,000 concurrent players open the store in the first 10 seconds of a drop with 10,000 units** (~30,000 req/s initial wave, plus 2s polling = up to 150,000 read req/s if uncached).
+   - **What breaks first (in order):**
+     1. *API ingress & read path:* 300k browsers loading catalog + polling `GET /api/offers/:id` every 2s overwhelms a single Node process and instantly exhausts the 20-connection Postgres pool (`503 SERVER_BUSY`). For a 10,000-unit numbered drop, returning all 10k unit statuses per poll multiplies bandwidth and serialization cost.
+     2. *Single-row lock contention on `offers`:* Even after reads are offloaded, 300k reserve attempts contending on 1 pooled `offers` row (lock hold ~1–2 ms → ~500–1,000 tx/s ceiling) causes massive lock queues and `lock_timeout=3s` (`55P03`) failures.
+     3. *Sweeper & refund worker co-location:* Running background workers inside every horizontally scaled API replica creates redundant polling and competes with request pool capacity.
+   - **What we would change:**
+     1. *Edge & Read Offload:* Serve SPA and 1–2s micro-cached anonymous catalog/stock snapshots from CDN; for numbered drops, split offer metadata from a compact bitmask/paged availability snapshot cached 1s at the edge (or push deltas via SSE/WebSocket fan-out). Never read from the primary for browsing — use read replicas behind the micro-cache, keeping reserve/checkout strictly on the primary.
+     2. *Admission Control (Virtual Waiting Room):* Put a token-gated waiting room in front of drop opening that admits players at a controlled rate (e.g., 1,000–2,000/s) using signed short-lived admission tokens; reject bots/excess traffic at the edge before it touches origin.
+     3. *Write-Path Sharding / Pre-Filtering:* For pooled drops, shard the hot offer counter into `K` buckets (e.g., 16–32 rows in `offer_stock_shards`, each with `CHECK (available >= 0)`) or use an atomic Redis reservation gate (Lua/DECR) with durable async write-through / Postgres confirmation, removing single-row lock serialization. For numbered drops, contention is already distributed across 10k rows; use `SKIP LOCKED` for "any available" and fast-fail taken serials.
+     4. *Decoupled Async Pipelines:* Decouple payment webhook ingestion (verify signature at edge/API → enqueue to SQS → idempotent consumer pool with RDS Proxy) and run the reservation sweeper + refund worker as dedicated worker services.
+   - **AWS Services Mapping:**
+     - **Edge / Ingress:** Amazon CloudFront + AWS WAF (Rate-Based Rules + Bot Control) + CloudFront Functions (waiting-room gate) + ALB.
+     - **Compute:** Amazon ECS on Fargate (or EKS) — separate autoscaling services for `api` (stateless), `webhook-consumers`, and `sweeper/refund-worker`.
+     - **Admission & Pre-filter / Micro-cache:** Amazon ElastiCache for Redis (waiting-room queue, rate limits, optional pooled stock pre-filter / read cache).
+     - **Database:** Amazon Aurora PostgreSQL (Multi-AZ primary for strongly consistent writes + Read Replicas for catalog reads) behind **RDS Proxy** for connection pooling across API tasks.
+     - **Messaging & Security/Observability:** Amazon SQS (standard/FIFO + DLQ for webhook & refund retries), AWS Secrets Manager + KMS, CloudWatch / OpenTelemetry tracing.
+6. **Our Own Live-Drop KPI (Brief §3):**
+   - **KPI:** **Zero Inventory Reconciliation Drift (`reconciliation_drift_offers = 0`)**
+   - **Why it matters:** Under high concurrency, retries, partial rollbacks, expiry sweeps, and late webhooks, subtle bugs can cause denormalized counters (`offers.available/reserved/sold`) to diverge from ledger truth (`orders`, `units`, `player_offer_usage`) even before a `CHECK` constraint trips.
+   - **Target:** `0` mismatched offers continuously (`100%` of live drops reconciled cleanly).
+   - **How it is checked:** DropVault already implements single-snapshot `REPEATABLE READ READ ONLY` invariant verification (`computeOfferStockSnapshot` in `apps/api/src/services/invariants.ts`), exposed in the Back Office live stock view (`GET /api/admin/offers/:id/stock` → `"Reconciled"` vs `"Inventory drift detected"`) and asserted in every proof test via `GET /__test/invariants/:offerId`. In production, a scheduled monitor runs this check every 60s on all active drops, alerting on-call and auto-pausing any offer with non-zero drift.
+
+---
+
+### Part 3 — Failure-Modes Register (F1–F12)
+
+Include a clean, scannable markdown table summarizing all 12 failure modes from the architecture grill session (`F1`–`F12`):
+- **F1:** Buyer visibility on late-refunded gift / recipient hiding unconfirmed gifts (fixed via viewer-shaped `My purchases` DTO).
+- **F2:** Wrong player consuming gift token (impossible — recipient check inside atomic `UPDATE ... WHERE`, proven by integration test).
+- **F3:** Rightful recipient losing claim on StrictMode/login redirect (fixed via explicit "Open gift" button mutation, `?next=`, `409 ALREADY_CLAIMED`).
+- **F4:** **Gift-hold griefing** (attacker reserves gifts for a victim to fill their limit for 7m at zero cost — **accepted & documented in v1**; pre-prod mitigations: per-buyer rate limits, max 1 active gift hold per buyer per offer, bot protection).
+- **F5:** 20-conn pool under 500 parallel requests (bounded: 10s acquire timeout, `lock_timeout=3s`, `statement_timeout=5s` → `503 SERVER_BUSY`, proof tests assert zero 5xx).
+- **F6:** Pool deadlock across outbound provider HTTP call + inbound webhook (prevented by invariant: no external I/O inside tx/pool checkout; signed checkout URL + post-commit refund worker).
+- **F7:** Reverse-proxy connection cap (`nginx`) causing 502s under 500-way burst (removed nginx; API serves SPA; proof tests call `http://api:3000` directly).
+- **F8:** First-time player 20 parallel requests racing on missing `player_offer_usage` row (safe via single-statement `INSERT ... ON CONFLICT DO UPDATE ... WHERE`).
+- **F9:** Double-click on checkout causing `23505` 500 (fixed via `INSERT INTO payments ... ON CONFLICT (order_id) DO NOTHING` returning existing pay URL).
+- **F10:** Double-click on reserve creating two holds (fixed via required `Idempotency-Key` UUID + `UNIQUE (buyer_id, idempotency_key)`).
+- **F11:** Forced sweep joining stale in-flight tick or skipping locked row (fixed in `sweepNow()`: awaits in-flight tick, runs fresh pass with fresh `now` and `FOR UPDATE` without `SKIP LOCKED`).
+- **F12:** Clock advance/reset during real traffic (contained & documented: single `now` per unit of work, wall-clock skew for webhook signatures, `WARN` log on advance/reset, run `verify.sh` outside live demos).
+- Also add one brief note on **expired unclaimed gift links**: delivery-only event; ownership, stock, and recipient limit do not revert; no link re-send in v1 because raw tokens are not stored.
+
+---
+
+### Part 4 — Proposed Back-Office Capability: "Pause Drop" (Brief §2.6)
+
+Clearly mark as **Proposed for v2 (design only, not implemented in v1 — no stubbed UI)**. Cover concisely:
+1. **Why an operator needs it:** During a live drop, an operator may discover a mispriced SKU, an unexpected bot wave, or a payment-provider outage and need to stop new reservations immediately without deleting the drop or breaking players already in checkout.
+2. **Schema & derived state:** Add nullable `paused_at timestamptz` (and optional `pause_reason text`) to `offers`. Update `deriveDropState`: `upcoming` → `ended` → **`paused`** (`paused_at IS NOT NULL`) → `sold_out` → `live`.
+3. **Behavioral rules (protecting invariants & in-flight buyers):**
+   - **New reservations:** Add `AND paused_at IS NULL` to the conditional `UPDATE offers` guard on reserve → returns `409 DROP_PAUSED`.
+   - **In-flight reservations & webhooks:** Existing `reserved` orders are **not** cancelled — players already at checkout can still finish paying, webhooks still confirm or auto-refund normally, and unpaid holds still expire back to `available_count` via the sweeper.
+   - **Unpausing:** `POST /api/admin/offers/:id/pause` (with `{ reason }`) and `POST /api/admin/offers/:id/unpause` are idempotent (`requireRole('admin')`), log structured audit events (`admin.offer_paused` / `admin.offer_unpaused`), and resume normal reservations immediately if `now < ends_at` and `available_count > 0`.
+
+---
+
+### Part 5 — AI Workflow (Brief §6.5)
+
+Write an authentic, specific ~25–40 line section explaining:
+1. **Tooling & setup:** Built using **Antigravity (Gemini)** (permitted alternative to Claude) with **`AGENTS.md`** as the single source of truth for invariants, lock order, config rules, and Definition of Done, plus **`CLAUDE.md`** pointing to `@AGENTS.md`. The verify skill lives in `.agents/skills/verify-dropvault/SKILL.md` (with `.claude/skills/verify-dropvault/SKILL.md` referencing it) and both delegate to `scripts/verify.sh` so the two entry points can never drift.
+2. **How we directed the AI:**
+   - **Plan → Grill → Stepwise Execution → Adversarial Review + Test Audit:** First resolved all 7 decisions, SQL schema, and deterministic test strategy in a written plan; stress-tested it with a dedicated failure-modes grill session (catching F1, F3, F9, F11 before writing code); executed in 9 scoped steps with small real commits; after major slices (Steps 3, 5, 7, 8), ran skeptical adversarial code reviews and test audits before moving on.
+   - Every main prompt was logged verbatim in chronological order in `AI_LOG.md`.
+3. **Concrete examples where the AI was wrong and how we caught & fixed them** (cite exact commits & files verified in `git log`):
+   - **Example 1 — Non-atomic admin stock reconciliation (`36f1207`):** In Step 4, the AI implemented `GET /api/admin/offers/:id/stock` by querying `offers` counters in one query and running `checkOfferInvariants` in separate queries. Under concurrent reservations between queries, a healthy drop could falsely report `"Inventory drift detected"`. Caught during Step 5 adversarial review; fixed by combining both reads into one `REPEATABLE READ READ ONLY` transaction (`computeOfferStockSnapshot` in `apps/api/src/services/invariants.ts`).
+   - **Example 2 — Portal-less date-time popover clipped by Mantine `Card` (`98f6d12`):** In Step 7, the AI set `withinPortal={false}` on `DateTimeRangeFilter` so Testing Library queries could find the popover inside the local DOM subtree. Because Mantine's `Card` (`DvCard`) sets `overflow: hidden`, the dropdown was silently clipped in real browsers while all jsdom unit tests passed. Caught during Step 7 adversarial review; fixed with `withinPortal={true}` and a DOM containment regression test asserting the popover mounts outside the `Card`.
+   - *(Optional brief 3rd bullet)* **Fallback 2s polling of 10k serials (`cd34134`):** In Step 8, `AdminLiveStockPage` reused `useOfferQuery` (2s poll) just to fetch static offer metadata when deep-linked, polling up to 10,000 `units` rows every 2s alongside `/stock`. Caught in Step 8 adversarial review and fixed via `{ refetchInterval: false }`.
+
+---
+
+## 3. Sync `AGENTS.md` and `AI_LOG.md`
+
+1. **`AGENTS.md` §2 (Repo Map):** Add two one-line bullets in their natural spot:
+   - `DECISIONS.md` — Architecture decisions, Engineering KPIs, scale design, failure modes, and AI workflow.
+   - `scripts/verify.sh` — Runs the proof-test container and prints the KPI report.
+   Do not alter any invariants or rules in `AGENTS.md`.
+2. **`AI_LOG.md`:**
+   - Append this Step 9 prompt **verbatim** at the end under a new conversation/step heading consistent with the existing format.
+   - Do **not** rewrite or delete existing entries. (If you notice any formatting oddity or stray prompt line such as line 131, mention it in your final report for the user to decide rather than silently mutating history.)
+
+---
+
+## 4. Clean-Room & Full Submission Verification (Run All, Report Real Output)
+
+Run every check below and report the **actual observed output** (including exact wall-clock build time and proof-test report table):
+
+### A. Static & Unit/Integration Gate
+```bash
+pnpm typecheck
+pnpm build
+pnpm test
+pnpm format:check
+```
+
+### B. Clean-Machine 2-Command Setup & Cold Build Timing (Target: < 10 min)
+```bash
+docker compose down -v
+rm -f .env
+time (./scripts/bootstrap.sh && docker compose up --build -d --wait)
+curl -fsS http://localhost:8080/api/health
+curl -fsS http://localhost:4000/health
+```
+- Confirm `.env` exists with `600` permissions and `git status --porcelain` does **not** show `.env`.
+- Confirm `GET /api/health` returns `200` with `"status":"ok"`, `"db":"up"`, `"clockOffsetMs":0`.
+
+### C. Proof Tests & Determinism
+```bash
+./scripts/verify.sh
+./scripts/verify.sh
+curl -fsS http://localhost:8080/api/health
+PROOF_REPEAT=5 ./scripts/verify.sh
+curl -fsS http://localhost:8080/api/health
+```
+- All 4 KPIs (`1`, `2a`, `2b`, `3`, `4` + `00-smoke`) must pass on both consecutive runs and across `PROOF_REPEAT=5`.
+- `clockOffsetMs` must be `0` after every run.
+
+### D. Quick End-to-End Smoke Checks (API + Logs + Auth Boundary)
+Verify against the running stack (`http://localhost:8080`):
+1. `GET /api/games` returns 3 games + `Cache-Control: public, max-age=300`.
+2. `GET /api/offers` returns `total: 150` seeded offers.
+3. Log in as `player1` → `GET /api/admin/orders` returns `403` (`FORBIDDEN`).
+4. Log in as `admin` → `GET /api/admin/orders` returns `200`; `GET /api/admin/offers/<id>/stock` returns `reconcile.ok: true`.
+5. `GET /gift/dummy-token` returns `200` HTML with `Referrer-Policy: no-referrer` and `Cache-Control: no-cache`.
+
+### E. Deliverables & Repo Hygiene Check
+```bash
+git status --porcelain
+git grep -n -I -E '[0-9a-f]{64}' -- . ':!pnpm-lock.yaml' || echo "no 64-hex secrets committed"
+```
+Confirm all Brief §6 deliverables exist and are non-empty:
+- `README.md`, `DECISIONS.md`, `AI_LOG.md`, `CLAUDE.md`, `AGENTS.md`
+- `.agents/skills/verify-dropvault/SKILL.md`, `.claude/skills/verify-dropvault/SKILL.md`
+- `scripts/bootstrap.sh`, `scripts/verify.sh`, `Dockerfile`, `compose.yaml`, `.env.example`
+
+---
+
+## 5. Commits (Conventional Messages, No Squash, No Push)
+
+1. `docs: complete submission README and sync AGENTS repo map`
+2. `docs: add DECISIONS.md with architecture decisions, KPIs, scale design, and AI workflow`
+3. `docs(ai-log): append step 9 prompt`
+
+---
+
+## 6. Final Report Format
+
+1. **Files created/modified**, with brief summary of each.
+2. **Commands run & measured outputs:**
+   - Static checks (`typecheck`, `build`, `test`, `format:check`).
+   - Measured cold build + startup time (`< 10 min`).
+   - Exact `./scripts/verify.sh` proof report table (run 1, run 2, and `PROOF_REPEAT=5`) + post-run `clockOffsetMs`.
+   - Smoke & repo-hygiene results.
+3. **Manual UI walkthrough reminder** (the 3-minute live browser sanity check for the user: keyboard `SerialPicker`, `DateTimeRangeFilter`, slow checkout webhook wait, gift claim via `docker compose logs api | grep gift.link_issued`, and Back Office live stock + webhook history).
+4. **Any anomalies or open items** noticed (e.g., `AI_LOG.md` line 131 if untouched).
+````
