@@ -412,4 +412,76 @@ describe('AdminOrdersPage', () => {
       `Offer ${DEEP_OFFER_ID.slice(0, 8)}…`,
     );
   });
+
+  it('supports pagination when total exceeds pageSize, Refresh refetch, and empty-state Reset all filters', async () => {
+    const user = userEvent.setup();
+    const orderUrls: string[] = [];
+    let forceEmpty = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.startsWith('/api/offers?')) {
+        return makeJsonResponse(200, {
+          items: [],
+          total: 0,
+          page: 1,
+          pageSize: 100,
+          serverTime: '2026-12-11T01:05:00.000Z',
+        });
+      }
+      if (url.startsWith('/api/admin/orders')) {
+        orderUrls.push(url);
+        const parsed = new URL(url, 'http://localhost:8080');
+        const pageNum = Number(parsed.searchParams.get('page') ?? '1');
+        if (forceEmpty) {
+          return makeJsonResponse(200, {
+            items: [],
+            total: 0,
+            page: pageNum,
+            pageSize: 25,
+            serverTime: '2026-12-11T01:05:00.000Z',
+          });
+        }
+        return makeJsonResponse(200, {
+          items: [pageNum === 1 ? ORDER_GIFT_CONFIRMED : ORDER_LATE_REFUND],
+          total: 30,
+          page: pageNum,
+          pageSize: 25,
+          serverTime: '2026-12-11T01:05:00.000Z',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOrders('/admin/orders?status=confirmed');
+
+    expect(await screen.findByText('Showing 1–25 of 30 orders')).toBeInTheDocument();
+    expect(screen.getByText('Obsidian Founder Crate')).toBeInTheDocument();
+
+    // Navigate to page 2
+    await user.click(screen.getByRole('button', { name: '2' }));
+    expect(await screen.findByText('Showing 26–30 of 30 orders')).toBeInTheDocument();
+    expect(screen.getByText('Solaris Vanguard Pool')).toBeInTheDocument();
+    expect(screen.getByTestId('orders-url')).toHaveTextContent(
+      '/admin/orders?status=confirmed&page=2',
+    );
+    expect(orderUrls.some((u) => u.includes('page=2') && u.includes('pageSize=25'))).toBe(true);
+
+    // Refresh refetches current filtered page and reflects updated empty state
+    forceEmpty = true;
+    const countBeforeRefresh = orderUrls.length;
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => {
+      expect(orderUrls.length).toBeGreaterThan(countBeforeRefresh);
+    });
+    expect(await screen.findByText('No orders found')).toBeInTheDocument();
+
+    // Empty-state "Reset all filters" clears status and page params
+    forceEmpty = false;
+    await user.click(screen.getByRole('button', { name: 'Reset all filters' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('orders-url')).toHaveTextContent('/admin/orders');
+    });
+    expect(await screen.findByText('Showing 1–25 of 30 orders')).toBeInTheDocument();
+  });
 });

@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AppProviders } from '../src/App.js';
+import { queryKeys } from '../src/api/queries.js';
 import { AdminCreateDropPage } from '../src/pages/admin/AdminCreateDropPage.js';
 
 const GAME_ID = '11111111-1111-4111-8111-111111111111';
@@ -29,21 +30,26 @@ function StockDestinationProbe() {
   return <div data-testid="stock-dest">{`${loc.pathname}${loc.search}`}</div>;
 }
 
-function renderCreateDrop() {
-  const qc = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
+function renderCreateDrop(qc?: QueryClient) {
+  const client =
+    qc ??
+    new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
 
-  return render(
-    <AppProviders queryClient={qc}>
-      <MemoryRouter initialEntries={['/admin/drops/new']}>
-        <Routes>
-          <Route path="/admin/drops/new" element={<AdminCreateDropPage />} />
-          <Route path="/admin/stock" element={<StockDestinationProbe />} />
-        </Routes>
-      </MemoryRouter>
-    </AppProviders>,
-  );
+  return {
+    qc: client,
+    ...render(
+      <AppProviders queryClient={client}>
+        <MemoryRouter initialEntries={['/admin/drops/new']}>
+          <Routes>
+            <Route path="/admin/drops/new" element={<AdminCreateDropPage />} />
+            <Route path="/admin/stock" element={<StockDestinationProbe />} />
+          </Routes>
+        </MemoryRouter>
+      </AppProviders>,
+    ),
+  };
 }
 
 describe('AdminCreateDropPage', () => {
@@ -71,7 +77,14 @@ describe('AdminCreateDropPage', () => {
       throw new Error(`Unexpected fetch URL: ${url}`);
     });
 
-    renderCreateDrop();
+    const { qc } = renderCreateDrop();
+    qc.setQueryData(queryKeys.offers({}), {
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: 24,
+      serverTime: '2026-12-11T00:00:00.000Z',
+    });
 
     // Wait for games to load
     const gameInput = await screen.findByPlaceholderText('Select a game');
@@ -161,7 +174,14 @@ describe('AdminCreateDropPage', () => {
       throw new Error(`Unexpected fetch URL: ${url}`);
     });
 
-    renderCreateDrop();
+    const { qc } = renderCreateDrop();
+    qc.setQueryData(queryKeys.offers({}), {
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: 24,
+      serverTime: '2026-12-11T00:00:00.000Z',
+    });
 
     await user.click(await screen.findByPlaceholderText('Select a game'));
     await user.click(await screen.findByRole('option', { name: 'Aether Rift' }));
@@ -207,6 +227,31 @@ describe('AdminCreateDropPage', () => {
     expect(Date.parse(String(capturedBody!.endsAt))).toBeGreaterThan(
       Date.parse(String(capturedBody!.opensAt)),
     );
+    expect(qc.getQueryState(queryKeys.offers({}))?.isInvalidated).toBe(true);
+  });
+
+  it('surfaces GET /api/games failure via DvAlert', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/games') {
+        return makeJsonResponse(
+          503,
+          {
+            code: 'SERVER_BUSY',
+            message: 'Games catalog unavailable',
+            requestId: 'req-games-503',
+          },
+          'req-games-503',
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderCreateDrop();
+
+    expect(await screen.findByText('Failed to load games')).toBeInTheDocument();
+    expect(screen.getByText('Games catalog unavailable')).toBeInTheDocument();
+    expect(screen.getByText('Request ID: req-games-503')).toBeInTheDocument();
   });
 
   it('disables submit button while pending and surfaces server 400/503 error with requestId via DvAlert', async () => {
@@ -239,7 +284,14 @@ describe('AdminCreateDropPage', () => {
       throw new Error(`Unexpected fetch URL: ${url}`);
     });
 
-    renderCreateDrop();
+    const { qc } = renderCreateDrop();
+    qc.setQueryData(queryKeys.offers({}), {
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: 24,
+      serverTime: '2026-12-11T00:00:00.000Z',
+    });
 
     await user.click(await screen.findByPlaceholderText('Select a game'));
     await user.click(await screen.findByRole('option', { name: 'Aether Rift' }));

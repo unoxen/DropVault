@@ -325,4 +325,74 @@ describe('AdminLiveStockPage', () => {
       expect(stockCalls).toBe(3);
     });
   });
+
+  it('polls stock endpoint every 2s automatically and filters drop list by search and state', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const offerListUrls: string[] = [];
+      let stockCalls = 0;
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('/api/offers?')) {
+          offerListUrls.push(url);
+          const filtered = url.includes('q=Solaris') ? [OFFER_2] : [OFFER_1, OFFER_2];
+          return makeJsonResponse(200, {
+            items: filtered,
+            total: filtered.length,
+            page: 1,
+            pageSize: 12,
+            serverTime: '2026-12-11T01:00:00.000Z',
+          });
+        }
+        if (url === `/api/admin/offers/${OFFER_1.id}/stock`) {
+          stockCalls += 1;
+          const reserved = stockCalls >= 2 ? 12 : 10;
+          const available = 80 - reserved;
+          return makeJsonResponse(200, {
+            offerId: OFFER_1.id,
+            stockType: 'numbered',
+            total: 100,
+            available,
+            reserved,
+            sold: 20,
+            dropState: 'live',
+            reconcile: { ok: true, diffs: [] },
+            serverTime: '2026-12-11T01:00:02.000Z',
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+
+      renderLiveStock();
+
+      expect(await screen.findByText('Reconciled')).toBeInTheDocument();
+      expect(screen.getByText('70')).toBeInTheDocument();
+      expect(stockCalls).toBe(1);
+
+      // Advance past the 2_000ms refetchInterval
+      await vi.advanceTimersByTimeAsync(2_100);
+      await waitFor(() => {
+        expect(stockCalls).toBeGreaterThanOrEqual(2);
+      });
+      expect(await screen.findByText('68')).toBeInTheDocument();
+      expect(screen.getByText('12')).toBeInTheDocument();
+
+      // Search drops (debounced 250ms) and filter by Drop state
+      await user.type(screen.getByLabelText('Search drops'), 'Solaris');
+      await vi.advanceTimersByTimeAsync(300);
+      await waitFor(() => {
+        expect(offerListUrls.some((u) => u.includes('q=Solaris'))).toBe(true);
+      });
+
+      await user.click(screen.getByRole('textbox', { name: 'Drop state' }));
+      await user.click(await screen.findByRole('option', { name: 'Live' }));
+      await waitFor(() => {
+        expect(offerListUrls.some((u) => u.includes('state=live'))).toBe(true);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

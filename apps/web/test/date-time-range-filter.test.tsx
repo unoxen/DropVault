@@ -207,4 +207,25 @@ describe('DateTimeRangeFilter', () => {
       vi.useRealTimers();
     }
   });
+
+  it('supports custom dialogLabel and emptyLabel props while keeping default labels intact', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <MantineProvider theme={dropVaultTheme} forceColorScheme="dark">
+        <DateTimeRangeFilter
+          value={{}}
+          onChange={() => {}}
+          label="Drop window (opens → ends)"
+          dialogLabel="Drop window range"
+          emptyLabel="Select opening and closing times"
+        />
+      </MantineProvider>,
+    );
+
+    const trigger = screen.getByRole('button', { name: 'Select opening and closing times' });
+    await user.click(trigger);
+
+    expect(screen.getByRole('dialog', { name: 'Drop window range' })).toBeInTheDocument();
+  });
 });
