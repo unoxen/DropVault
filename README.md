@@ -6,9 +6,9 @@ DropVault is a limited-drop store for in-game offers with **pooled** and **numbe
 
 ## Architecture & Services
 
-| Service         | Host URL / Bind          | Role                                                                                         |
+| Compose Service | Host URL / Bind          | Role                                                                                         |
 | --------------- | ------------------------ | -------------------------------------------------------------------------------------------- |
-| `api`           | `http://localhost:8080`  | Fastify API + built React SPA (`@fastify/static`), migrations, seed, sweeper & refund worker |
+| `api`           | `http://localhost:8080`  | **DropVault Web App** (built React SPA) + Fastify API (`/api/*`), migrations, seed & workers |
 | `payments-mock` | `http://localhost:4000`  | Interactive mock checkout (`/pay`), signed webhook dispatcher, `/simulate`, `/refunds`       |
 | `postgres`      | `127.0.0.1:5432`         | PostgreSQL 16 primary store (`pgdata` volume)                                                |
 | `proof-tests`   | Compose `--profile test` | Sequential black-box HTTP proof suite hitting `http://api:3000` directly                     |
@@ -27,22 +27,29 @@ DropVault is a limited-drop store for in-game offers with **pooled** and **numbe
 
 ## Quick Start (Clean Machine, < 10 min)
 
-Prerequisites: Docker with Compose v2 (`docker compose`).
+Prerequisites: Docker with Compose v2 (`docker compose`) and `openssl`.
 
 ```bash
 ./scripts/bootstrap.sh
-docker compose up --build
+docker compose up -d --build
 ```
 
 1. `./scripts/bootstrap.sh` verifies Docker + Compose v2 and creates a git-ignored `.env` (`chmod 600`) from `.env.example` with 4 independent 32-byte random secrets (`POSTGRES_PASSWORD`, `WEBHOOK_SECRET`, `PROVIDER_API_KEY`, `TEST_CONTROL_TOKEN`). Re-running keeps `.env` intact unless `--force` is passed.
-2. `docker compose up --build` builds one shared multi-stage image (`dropvault:local`), starts Postgres 16, applies SQL migrations at API boot under `pg_advisory_lock`, seeds the database if empty, and starts `api` (`http://localhost:8080`) and `payments-mock` (`http://localhost:4000`).
+2. `docker compose up -d --build` builds one shared multi-stage image (`dropvault:local`), starts Postgres 16, applies SQL migrations at boot under `pg_advisory_lock`, seeds the database if empty, and starts the **DropVault Web App & API** at `http://localhost:8080` (the `api` container serves both the built React frontend and `/api/*` on the same origin) plus `payments-mock` at `http://localhost:4000`.
 
-Verify health:
+Wait for startup and verify health:
 
 ```bash
 curl -fsS http://localhost:8080/api/health
 # {"status":"ok","db":"up","serverTime":"...","clockOffsetMs":0,"version":"0.1.0"}
 ```
+
+### Open the Web App
+
+- **Storefront & Catalog:** [`http://localhost:8080`](http://localhost:8080) — sign in with `player1` / `player1234` (see full account table below).
+- **Back Office (Admin):** [`http://localhost:8080/admin`](http://localhost:8080/admin) — sign in with `admin` / `admin1234`.
+- **Mock Payment Provider:** [`http://localhost:4000`](http://localhost:4000) — opened automatically via checkout redirect.
+- **Logs & Shutdown:** Run `docker compose logs -f api` to stream logs; run `docker compose down -v` to stop services and wipe local state.
 
 ## Seeded Data & Test Accounts
 
@@ -88,7 +95,7 @@ With the stack running, execute the deterministic black-box proof suite (`00-smo
 ./scripts/verify.sh
 ```
 
-`scripts/verify.sh` runs `docker compose --profile test run --rm --no-deps proof-tests` sequentially (`fileParallelism: false`) and prints a pass/fail KPI table with observed stock numbers. To check for flakiness across repeated runs:
+`scripts/verify.sh` runs `docker compose --profile test run --rm --no-deps proof-tests` sequentially (`fileParallelism: false`), installs an `EXIT`/`INT`/`TERM` clock-reset trap so interrupted runs leave `clockOffsetMs: 0`, and prints a pass/fail KPI table with observed stock numbers. To check for flakiness across repeated runs:
 
 ```bash
 PROOF_REPEAT=5 ./scripts/verify.sh
@@ -97,7 +104,7 @@ PROOF_REPEAT=5 ./scripts/verify.sh
 Agent verify skills wrap the same script:
 
 - Primary: [`.agents/skills/verify-dropvault/SKILL.md`](./.agents/skills/verify-dropvault/SKILL.md)
-- Reference: [`.claude/skills/verify-dropvault/SKILL.md`](./.claude/skills/verify-dropvault/SKILL.md)
+- Claude Code mirror: [`.claude/skills/verify-dropvault/SKILL.md`](./.claude/skills/verify-dropvault/SKILL.md)
 
 > **Operational warning:** Run `./scripts/verify.sh` **when nobody is actively demoing the store**. Proof Test #4 advances the in-memory `ControllableClock` by `TTL + 1s` for ~1 second and resets it to `0` in `afterAll` (and `globalSetup`). While advanced, the 1-second reservation sweeper can expire active manual holds early, and any real payment arriving during that window will be auto-refunded. After `verify.sh` finishes, confirm `clockOffsetMs` is `0` on `GET http://localhost:8080/api/health`.
 

@@ -81,7 +81,7 @@ DropVault is a limited-drop store for in-game offers. It supports pooled and num
 
 ## 9. Definition of Done
 
-- `pnpm typecheck && pnpm test && pnpm format:check` passes.
+- `pnpm typecheck && pnpm build && pnpm test && pnpm format:check` passes.
 - The full stack starts cleanly with `./scripts/bootstrap.sh && docker compose up --build`.
 - All proof tests pass against the running stack.
 - Docs (`README.md` / `DECISIONS.md`) are updated when behaviour changes.
@@ -92,4 +92,4 @@ DropVault is a limited-drop store for in-game offers. It supports pooled and num
 
 ## 11. Verify Skill
 
-- `.agents/skills/verify-dropvault/SKILL.md` runs the proof tests and prints the report.
+- `.agents/skills/verify-dropvault/SKILL.md` and its Claude Code mirror `.claude/skills/verify-dropvault/SKILL.md` run `./scripts/verify.sh` (the proof tests) and print the report.

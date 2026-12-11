@@ -127,9 +127,6 @@ Create a detailed prompt for the step 7
 7 steps from the plan are impelemented
 `/adversarial-review` Review the current implementation
 
-### Prompt 24
-Qjsba8_HOY-skdUP3qqB2Qk
-
 ### Prompt 25
 `/compact` summaraize the chat. Leave only sammary, the task attached document, and the plan
 
@@ -4635,3 +4632,82 @@ Confirm all Brief §6 deliverables exist and are non-empty:
 Address proposed fixes and add missing test cases
 
 After each fix and a new test case run `/test-audit` to make sure no new issue comes up.
+
+
+## Conversation: Final Pre-Submission Validation Fixes
+
+### Prompt 1
+````
+/goal 
+Address the final pre-submission validation findings (1 blocker + easy low-risk fixes + high-value test hardening) in `/Users/admin/Projects/DropVault`. Keep diffs minimal and scoped, and preserve all `AGENTS.md` invariants.
+
+## 1. Blocker (Clean-Machine Setup)
+
+1. **`compose.yaml` (lines 57–60, 77–79) — Prevent Docker Hub pull failure on clean machines:**
+   - Currently only `api` declares `build: .` for `image: dropvault:local`. Neither `payments-mock` nor `proof-tests` has `build: .`, so on a clean machine without a prebuilt `dropvault:local` image, `docker compose up --build` (or `docker compose --profile test run --rm --build proof-tests`) can attempt to pull `docker.io/library/dropvault:local` and fail with `pull access denied`.
+   - **Fix:** Add `build: .` alongside `image: dropvault:local` to both `payments-mock` and `proof-tests` (BuildKit deduplicates the shared build context/cache).
+
+## 2. Backend, Security & Scripts (Easy Fixes)
+
+2. **`apps/api/src/http/server.ts` (lines 64–96) — Fix uncommitted `serializers.req` access-log regression:**
+   - The new `serializers.req` copies `out.headers = raw.headers` whenever `raw.headers !== undefined`. Because every real `FastifyRequest` has `.headers`, every incoming HTTP access log now dumps ALL headers (including unredacted `referer` that can carry `/gift/<token>` and `x-signature`), while dropping `remoteAddress` (`raw.ip`) and `remotePort` (`raw.socket?.remotePort`).
+   - **Fix:**
+     - Add `'req.headers.referer'` to `redact`.
+     - In `serializers.req(req)`:
+       - For synthetic manual log objects (where `raw.method === undefined && raw.url === undefined`, e.g., `req.log.info({ req: { headers: req.headers } })`), return `{ headers: raw.headers }` so existing redaction tests keep working.
+       - For real HTTP request objects, omit `headers` (matching Fastify's default `asReqValue`), scrub `url: scrubGiftUrl(raw.url)`, and restore `remoteAddress: raw.ip ?? raw.remoteAddress` and `remotePort: raw.socket?.remotePort ?? raw.remotePort`.
+     - Add a regression test in `apps/api/test/health.test.ts` verifying that a real HTTP request with `Referer: http://localhost:8080/gift/<secret>` and `x-signature: t=1,v1=abc` does NOT dump `req.headers` or leak the gift token into access logs.
+
+3. **`apps/api/src/routes/webhooks.ts` (lines 380–390) — Gate raw gift `claimUrl` log on non-production:**
+   - Only include `claimUrl` in the `gift.link_issued` log payload when `config.APP_ENV !== 'production'`. In `production`, log `{ event: 'gift.link_issued', orderId, recipient }` without `claimUrl`. Add a test covering this in `apps/api/test/webhooks-refunds.int.test.ts` (or a unit test) and note it in `DECISIONS.md` Security KPI.
+
+4. **`apps/api/src/jobs/sweeper.ts` (lines 61–88, 143–151) — Add `stopping` flag for fast `SIGTERM` shutdown:**
+   - Mirror `RefundWorker`: track `private stopping = false`, set `this.stopping = false` in `start()`, set `this.stopping = true` in `stop()`, and `if (this.stopping) break;` inside the candidate order loop so shutdown does not block on up to 200 sequential transactions.
+
+5. **`scripts/bootstrap.sh` (top of file) & `.env.example`:**
+   - Add `REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"` and `cd "$REPO_ROOT"` at the top of `scripts/bootstrap.sh` (matching `scripts/verify.sh`) so it works when invoked from outside repo root.
+   - Add `DB_POOL_MAX=20` (with a short comment) to `.env.example` so every Zod-validated env var in `apps/api/src/config.ts` is documented per `AGENTS.md` §6.
+
+## 3. Frontend UX & Edge Cases (Easy Fixes)
+
+6. **`apps/web/src/pages/MyPurchasesPage.tsx` (line 112):** Guard the empty-state card with `ordersQuery.data && filteredItems.length === 0` so fetch errors do not simultaneously show `"No orders in this view"` under `<DvAlert />`.
+7. **`apps/web/src/components/ui/DvCountdown.tsx` (lines 38–62):** Store `onElapsed` in a ref (`onElapsedRef.current = onElapsed`) and call `onElapsedRef.current?.()` inside the timer effect to prevent stale closures.
+8. **`apps/web/src/pages/OrderDetailPage.tsx` (lines 361–363):** Change `"No receipt was issued and your purchase limit was not consumed."` to `"No receipt was issued and no purchase limit was consumed."` so wording is accurate for gifted orders too.
+9. **`apps/web/src/components/ui/AppShellLayout.tsx` (lines 113–116):** When `location.pathname === '/login'`, keep `location.pathname + location.search` on the header `Sign in` link instead of nesting `/login?next=%2Flogin...`.
+
+## 4. Claude Code Deliverables & Docs (Easy Fixes)
+
+10. **Make `.claude/skills/verify-dropvault/SKILL.md` self-contained for Claude Code:**
+    - Copy the full `description` frontmatter and 4 concise verification steps from `.agents/skills/verify-dropvault/SKILL.md` directly into `.claude/skills/verify-dropvault/SKILL.md` (with a 1-line note that it mirrors `.agents/skills/verify-dropvault/SKILL.md` and both invoke `./scripts/verify.sh`), so Claude Code doesn't need an extra read into `.agents/`.
+    - Mention `scripts/verify.sh`'s `EXIT`/`INT`/`TERM` clock-reset trap in both skill files and in `README.md` (line 102).
+    - Update `AGENTS.md` §11 (lines 93–95) to mention both `.agents/skills/verify-dropvault/SKILL.md` and `.claude/skills/verify-dropvault/SKILL.md`, and add `pnpm build` to `AGENTS.md` §9 Definition of Done (line 84).
+11. **`AI_LOG.md` (lines 130–131):** Remove the stray clipboard token `Qjsba8_HOY-skdUP3qqB2Qk` under `### Prompt 24`.
+
+## 5. High-Value Test Hardening (Easy Fixes)
+
+12. **`apps/web/test/date-time-range-filter.test.tsx` (lines 137–144):** Assert the displayed/emitted timestamp actually shifts by `+1m` (`+60_000ms`) and `-1m` when clicking `Increase minute` / `Decrease minute` (currently clicks then hits `Escape` with no assertion).
+13. **Add 3 missing concurrency integration tests:**
+    - `apps/api/test/orders-gifts-admin-testcontrols.int.test.ts`:
+      - Concurrent double-claim: `Promise.all` of 2 `POST /api/gifts/claim` calls with the same token as recipient → `[200, 409]` (`ALREADY_CLAIMED`).
+      - Parallel multi-buyer gift reserves targeting the same recipient against `perPlayerLimit: 2` → 2 wins, remainder `409 LIMIT_EXCEEDED`.
+    - `apps/api/test/inventory-reserve-checkout.int.test.ts`:
+      - 20 concurrent numbered `"any available"` (`{ quantity: 1 }`) reserves on a 5-unit drop → 5 distinct serials + 15 `409 SOLD_OUT`, `0` 5xx.
+      - Parallel overlapping reversed-order multi-serial reserves (`serials: [1, 2]` vs `serials: [2, 1]`) → 1 winner, 1 `409 SERIAL_TAKEN`, `0` 5xx (verifying deadlock-free ascending lock order).
+14. **Proof test & test-hygiene hardening:**
+    - `tests/proof/03-webhook-correctness.proof.ts`: Add a `tamperSignature: true` delivery *before* `dup-pair` asserting `401 UNAUTHORIZED` (proving a tampered webhook cannot confirm a *pending* payment), followed by `d0`/`d1` yielding `[APPLIED, DUPLICATE]`.
+    - `tests/proof/04-expiry.proof.ts` (lines 256–259): Do not throw from `expect(reset.offsetMs).toBe(0)` inside `finally` (which can mask primary errors); call `resetClock()` safely in `finally` and assert `offsetMs === 0` in the happy path and `afterAll`.
+    - `apps/web/test/admin-live-stock.test.tsx` (lines 330–572): Call `qc.clear()` and `unmount()` in `finally` before `vi.useRealTimers()` in all 4 fake-timer polling tests.
+    - `apps/api/test/inventory-reserve-checkout.int.test.ts:763-771` & `apps/api/test/orders-gifts-admin-testcontrols.int.test.ts:558-563, 721-726, 793-798, 821-826`: Assert `statusCode === 200` and expected `WebhookAckResponse.parse(...).result` on intermediate setup webhook calls.
+    - `apps/api/test/admin-offers.int.test.ts` (lines 491–497): Drop the brittle `expect(connectSpy).toHaveBeenCalledTimes(2)` assertion (keep `snapshotTxCount === 1`, `concurrentMutationRan === true`, and pre/post payload assertions).
+    - Add a compact anonymous `401` matrix (`/api/orders/:id/checkout`, `/api/orders`, `/api/orders/:id`, `/api/receipts/:id`, `/api/gifts/claim`, `/api/admin/orders`), checkout invalid/unknown UUID `400/404`, and signed schema-invalid webhook `400 VALIDATION_FAILED` (`0` DB writes), plus extract a shared `apps/api/test/helpers/db-env.ts` so all 11 DB-gated test files consistently warn locally when `DATABASE_URL` is unset and throw when `CI=true || REQUIRE_DB=true`.
+
+## 6. Final Verification & Clean Commit
+
+15. Run:
+    - `pnpm typecheck && pnpm build && pnpm test && pnpm format:check`
+    - Rebuild and restart the Compose stack so the running containers include all fixes: `docker compose up --build -d --wait`
+    - Run `./scripts/verify.sh` (and confirm `clockOffsetMs: 0` on `http://localhost:8080/api/health`).
+    - Commit the existing uncommitted changes and these fixes in clean, scoped conventional commits (do not squash; do not push unless asked).
+
+When you finish implementation, validate it with using /test-audit
+````
