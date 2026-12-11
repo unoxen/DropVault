@@ -55,50 +55,90 @@ describe('01-no-oversell-pooled', () => {
 
       const players = await api.test.createPlayers(500, 'pooled');
 
-      const outcomes = await Promise.all(
-        players.map(async (player) => {
-          const reserveRes = await player.reserve(drop.id, { quantity: 1 });
-          expect(
-            reserveRes.status,
-            `Unexpected 5xx on reserve: ${!reserveRes.ok ? reserveRes.rawText : ''}`,
-          ).toBeLessThan(500);
+      type PooledOutcome =
+        | { kind: 'winner'; orderId: string; buyerId: string }
+        | { kind: 'loser'; status: number; errorCode: string | null; rawText: string }
+        | {
+            kind: 'failed';
+            stage: 'reserve' | 'checkout' | 'webhook' | 'exception';
+            status: number;
+            detail: string;
+          };
 
-          if (!reserveRes.ok) {
+      const outcomes = await Promise.all(
+        players.map(async (player): Promise<PooledOutcome> => {
+          try {
+            const reserveRes = await player.reserve(drop.id, { quantity: 1 });
+            if (reserveRes.status >= 500) {
+              return {
+                kind: 'failed',
+                stage: 'reserve',
+                status: reserveRes.status,
+                detail: !reserveRes.ok ? reserveRes.rawText : 'Unexpected 5xx on reserve',
+              };
+            }
+
+            if (!reserveRes.ok) {
+              return {
+                kind: 'loser',
+                status: reserveRes.status,
+                errorCode: reserveRes.error?.code ?? null,
+                rawText: reserveRes.rawText,
+              };
+            }
+
+            if (reserveRes.status !== 201) {
+              return {
+                kind: 'failed',
+                stage: 'reserve',
+                status: reserveRes.status,
+                detail: `Expected HTTP 201 on reserve, got ${reserveRes.status}`,
+              };
+            }
+
+            const checkoutRes = await player.checkout(reserveRes.data.orderId);
+            if (checkoutRes.status >= 500 || !checkoutRes.ok || checkoutRes.status !== 201) {
+              return {
+                kind: 'failed',
+                stage: 'checkout',
+                status: checkoutRes.status,
+                detail: !checkoutRes.ok
+                  ? checkoutRes.rawText
+                  : `Expected HTTP 201 on checkout, got ${checkoutRes.status}`,
+              };
+            }
+
+            const sim = await payments.simulateSync({
+              paymentId: checkoutRes.data.paymentId,
+              amountCents: checkoutRes.data.amountCents,
+              script: [{ type: WebhookEventType.PAYMENT_SUCCEEDED }],
+            });
+            if (
+              sim.deliveries.length !== 1 ||
+              sim.deliveries[0]?.httpStatus !== 200 ||
+              sim.deliveries[0]?.apiResult !== WebhookEventResult.APPLIED
+            ) {
+              return {
+                kind: 'failed',
+                stage: 'webhook',
+                status: sim.deliveries[0]?.httpStatus ?? 0,
+                detail: JSON.stringify(sim.deliveries),
+              };
+            }
+
             return {
-              kind: 'loser' as const,
-              status: reserveRes.status,
-              errorCode: reserveRes.error?.code ?? null,
-              rawText: reserveRes.rawText,
+              kind: 'winner',
+              orderId: reserveRes.data.orderId,
+              buyerId: reserveRes.data.buyerId,
+            };
+          } catch (err) {
+            return {
+              kind: 'failed',
+              stage: 'exception',
+              status: 0,
+              detail: err instanceof Error ? err.message : String(err),
             };
           }
-
-          expect(reserveRes.status).toBe(201);
-
-          const checkoutRes = await player.checkout(reserveRes.data.orderId);
-          expect(
-            checkoutRes.status,
-            `Unexpected 5xx on checkout: ${!checkoutRes.ok ? checkoutRes.rawText : ''}`,
-          ).toBeLessThan(500);
-          expect(checkoutRes.ok).toBe(true);
-          if (!checkoutRes.ok) {
-            throw new Error(`Winner checkout failed with ${checkoutRes.status}`);
-          }
-          expect(checkoutRes.status).toBe(201);
-
-          const sim = await payments.simulateSync({
-            paymentId: checkoutRes.data.paymentId,
-            amountCents: checkoutRes.data.amountCents,
-            script: [{ type: WebhookEventType.PAYMENT_SUCCEEDED }],
-          });
-          expect(sim.deliveries).toHaveLength(1);
-          expect(sim.deliveries[0]?.httpStatus).toBe(200);
-          expect(sim.deliveries[0]?.apiResult).toBe(WebhookEventResult.APPLIED);
-
-          return {
-            kind: 'winner' as const,
-            orderId: reserveRes.data.orderId,
-            buyerId: reserveRes.data.buyerId,
-          };
         }),
       );
 
@@ -112,16 +152,21 @@ describe('01-no-oversell-pooled', () => {
 
       const winners = outcomes.filter((o) => o.kind === 'winner');
       const losers = outcomes.filter((o) => o.kind === 'loser');
+      const failures = outcomes.filter((o) => o.kind === 'failed');
 
       setProofMeta(ctx, {
         id: kpiId,
         kpi: kpiName,
         expected,
-        actual: `${winners.length} confirmed, ${losers.length} rejected (iter ${iter}/${env.PROOF_REPEAT})`,
+        actual: `${winners.length} confirmed, ${losers.length} rejected, ${failures.length} failed (iter ${iter}/${env.PROOF_REPEAT})`,
         stock: lastStock,
-        detail: `${outcomes.length} attempts → ${winners.length} confirmed, ${losers.length} rejected`,
+        detail: `${outcomes.length} attempts → ${winners.length} confirmed, ${losers.length} rejected, ${failures.length} failed`,
       });
 
+      expect(
+        failures,
+        `Unexpected failures in concurrent burst: ${JSON.stringify(failures.slice(0, 5))}`,
+      ).toEqual([]);
       expect(outcomes).toHaveLength(500);
       expect(winners).toHaveLength(50);
       expect(losers).toHaveLength(450);
