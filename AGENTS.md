@@ -9,11 +9,13 @@ DropVault is a limited-drop store for in-game offers. It supports pooled and num
 - `AGENTS.md` — Main agent instructions (this file).
 - `CLAUDE.md` — Pointer to `AGENTS.md`.
 - `AI_LOG.md` — Verbatim log of main prompts in chronological order.
+- `DECISIONS.md` — Architecture decisions, Engineering KPIs, scale design, failure modes, and AI workflow.
 - `README.md` — Quick start and local dev instructions.
 - `.env.example` — Committed env template with placeholders only.
 - `Dockerfile` — Single multi-stage image for `api`, `payments-mock`, and `proof-tests`.
 - `compose.yaml` — Postgres 16, `api`, `payments-mock`, and `proof-tests` (`test` profile).
 - `scripts/bootstrap.sh` — Generates `.env` with independent random secrets.
+- `scripts/verify.sh` — Runs the proof-test container and prints the KPI report.
 - `.vscode/launch.json` — Debug configs for API, mock, attach `:9229`, and proof tests.
 - `db/migrations/` — Plain SQL migrations applied by `apps/api` at boot.
 - `packages/shared/` — `@dropvault/shared`: zod schemas and error codes.
