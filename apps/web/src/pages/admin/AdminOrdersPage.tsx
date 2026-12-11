@@ -229,7 +229,9 @@ export function AdminOrdersPage() {
           {data
             ? data.total === 0
               ? '0 orders found'
-              : `Showing ${startIdx}–${endIdx} of ${data.total} orders`
+              : data.items.length === 0
+                ? `Showing 0 of ${data.total} orders`
+                : `Showing ${startIdx}–${endIdx} of ${data.total} orders`
             : 'Loading orders…'}
         </Text>
         {ordersQuery.isFetching ? <Loader size="xs" color="gold" /> : null}

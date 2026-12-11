@@ -460,54 +460,61 @@ describe('AdminLiveStockPage', () => {
     }
   });
 
-  it('stops 2s polling on terminal 404 error and allows manual Retry', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-      let stockCalls = 0;
+  it.each([
+    { status: 400, code: 'VALIDATION_FAILED', message: 'Invalid offerId UUID' },
+    { status: 404, code: 'NOT_FOUND', message: 'Offer not found' },
+  ])(
+    'stops 2s polling on terminal $status error and allows manual Retry',
+    async ({ status, code, message }) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+        let stockCalls = 0;
 
-      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-        const url = typeof input === 'string' ? input : input.toString();
-        if (url.startsWith('/api/offers?')) {
-          return makeJsonResponse(200, {
-            items: [OFFER_1],
-            total: 1,
-            page: 1,
-            pageSize: 12,
-            serverTime: '2026-12-11T01:00:00.000Z',
-          });
-        }
-        if (url === `/api/admin/offers/${OFFER_1.id}/stock`) {
-          stockCalls += 1;
-          return makeJsonResponse(404, {
-            code: 'NOT_FOUND',
-            message: 'Offer not found',
-            requestId: 'req-stock-404',
-          });
-        }
-        throw new Error(`Unexpected fetch URL: ${url}`);
-      });
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.startsWith('/api/offers?')) {
+            return makeJsonResponse(200, {
+              items: [OFFER_1],
+              total: 1,
+              page: 1,
+              pageSize: 12,
+              serverTime: '2026-12-11T01:00:00.000Z',
+            });
+          }
+          if (url === `/api/admin/offers/${OFFER_1.id}/stock`) {
+            stockCalls += 1;
+            return makeJsonResponse(status, {
+              code,
+              message,
+              requestId: `req-stock-${status}`,
+            });
+          }
+          throw new Error(`Unexpected fetch URL: ${url}`);
+        });
 
-      renderLiveStock();
+        renderLiveStock();
 
-      expect(await screen.findByText('Unable to load live stock')).toBeInTheDocument();
-      expect(screen.getByText('Offer not found')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
-      expect(stockCalls).toBe(1);
+        expect(await screen.findByText('Unable to load live stock')).toBeInTheDocument();
+        expect(screen.getByText(message)).toBeInTheDocument();
+        expect(screen.getByText(`Request ID: req-stock-${status}`)).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+        expect(stockCalls).toBe(1);
 
-      await vi.advanceTimersByTimeAsync(4_500);
-      expect(stockCalls).toBe(1);
-      expect(screen.getByText('Unable to load live stock')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+        await vi.advanceTimersByTimeAsync(4_500);
+        expect(stockCalls).toBe(1);
+        expect(screen.getByText('Unable to load live stock')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
 
-      await user.click(screen.getByRole('button', { name: 'Retry' }));
-      await waitFor(() => {
-        expect(stockCalls).toBe(2);
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+        await user.click(screen.getByRole('button', { name: 'Retry' }));
+        await waitFor(() => {
+          expect(stockCalls).toBe(2);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it('continues 2s polling after transient 503 error and recovers automatically', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });

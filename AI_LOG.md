@@ -4210,3 +4210,12 @@ Apply these 3 small, focused fixes from the Step 8 adversarial review in `/Users
 
 When you finish implementation, validate it with using /test-audit
 ````
+
+
+### Prompt 4
+````
+/goal 
+Address proposed fixes and add missing test cases
+
+After each fix and a new test case run /test-audit  to make sure no new issue comes up.
+````
