@@ -359,7 +359,7 @@ export function OrderDetailPage() {
                   : 'Payment arrived after your reservation expired — automatic refund in progress…'}
             </Text>
             <Text size="xs" c="dimmed">
-              No receipt was issued and your purchase limit was not consumed.
+              No receipt was issued and no purchase limit was consumed.
             </Text>
           </Stack>
         </DvAlert>

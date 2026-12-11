@@ -109,7 +109,7 @@ export function MyPurchasesPage() {
         <Center py="xl">
           <Loader color="gold" />
         </Center>
-      ) : filteredItems.length === 0 ? (
+      ) : ordersQuery.data && filteredItems.length === 0 ? (
         <DvCard>
           <Stack align="center" gap="sm" py="lg">
             <ShoppingBag size={28} color="#64748b" />
@@ -124,7 +124,7 @@ export function MyPurchasesPage() {
             </DvButton>
           </Stack>
         </DvCard>
-      ) : (
+      ) : filteredItems.length > 0 ? (
         <Stack gap="md">
           {filteredItems.map((order) => (
             <OrderRowCard
@@ -135,7 +135,7 @@ export function MyPurchasesPage() {
             />
           ))}
         </Stack>
-      )}
+      ) : null}
 
       <Modal
         opened={Boolean(activeReceiptId)}

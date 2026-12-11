@@ -112,7 +112,11 @@ export function AppShellLayout({ children }: AppShellLayoutProps) {
               ) : (
                 <DvButton
                   component={Link}
-                  to={`/login?next=${encodeURIComponent(location.pathname + location.search)}`}
+                  to={
+                    location.pathname === '/login'
+                      ? location.pathname + location.search
+                      : `/login?next=${encodeURIComponent(location.pathname + location.search)}`
+                  }
                   size="xs"
                   dvVariant="primary"
                   leftSection={<LogIn size={14} />}

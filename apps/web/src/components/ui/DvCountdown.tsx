@@ -34,6 +34,8 @@ export function DvCountdown({
 
   const [remainingMs, setRemainingMs] = useState<number>(computeRemaining);
   const firedRef = useRef(false);
+  const onElapsedRef = useRef(onElapsed);
+  onElapsedRef.current = onElapsed;
 
   useEffect(() => {
     firedRef.current = false;
@@ -42,7 +44,7 @@ export function DvCountdown({
     if (initial <= 0) {
       if (!firedRef.current) {
         firedRef.current = true;
-        onElapsed?.();
+        onElapsedRef.current?.();
       }
       return;
     }
@@ -52,7 +54,7 @@ export function DvCountdown({
       setRemainingMs(next);
       if (next <= 0 && !firedRef.current) {
         firedRef.current = true;
-        onElapsed?.();
+        onElapsedRef.current?.();
         window.clearInterval(timer);
       }
     }, 500);
