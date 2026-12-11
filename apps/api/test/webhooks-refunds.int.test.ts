@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
+  AdminOrdersResponse,
   CheckoutResponse,
   ErrorBody,
   ErrorCode,
@@ -126,7 +127,7 @@ describe.skipIf(!databaseUrl)('Webhooks & auto-refund integration', () => {
   async function createLiveNumberedOffer(
     app: ReturnType<typeof buildServer>,
     adminCookie: string,
-    clock: ControllableClock,
+    clock: Clock,
     totalStock = 5,
   ) {
     const gameId = (await pool.query<{ id: string }>('SELECT id FROM games LIMIT 1')).rows[0]!.id;
@@ -924,6 +925,224 @@ describe.skipIf(!databaseUrl)('Webhooks & auto-refund integration', () => {
       expect(inv.ok).toBe(true);
       expect(inv.counters).toEqual({ total: 5, available: 5, reserved: 0, sold: 0 });
       expect(inv.recomputed.usageHeld).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('samples webhook Clock after acquiring payments FOR UPDATE lock (f56b5c9)', async () => {
+    let fixedNowMs = new Date('2027-06-01T12:00:00.000Z').getTime();
+    const fixedClock: Clock = {
+      now: () => new Date(fixedNowMs),
+      offsetMs: () => 0,
+    };
+    const app = buildServer({
+      config: makeConfig(dbUrl),
+      pool,
+      clock: fixedClock,
+      version: '0.1.0',
+    });
+
+    try {
+      const adminCookie = await login(app, 'admin', 'admin1234');
+      const p1Cookie = await login(app, 'player1', 'player1234');
+      const offer = await createLiveNumberedOffer(app, adminCookie, fixedClock, 2);
+
+      const order = ReserveOrderResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/offers/${offer.id}/reserve`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+            headers: { 'idempotency-key': randomUUID() },
+            payload: { serials: [1] },
+          })
+        ).json(),
+      );
+      const payment = CheckoutResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/orders/${order.orderId}/checkout`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+          })
+        ).json(),
+      );
+
+      // Hold the payments row lock on a separate connection so the webhook blocks at FOR UPDATE.
+      const lockClient = await pool.connect();
+      let lockReleased = false;
+      let whPromise: Promise<Awaited<ReturnType<typeof sendSignedWebhook>>> | null = null;
+      const preLockMs = fixedNowMs + 1_000;
+      const postLockMs = fixedNowMs + 6_000;
+      fixedNowMs = preLockMs;
+
+      try {
+        await lockClient.query('BEGIN');
+        await lockClient.query('SELECT id FROM payments WHERE id = $1 FOR UPDATE', [
+          payment.paymentId,
+        ]);
+
+        whPromise = sendSignedWebhook(app, {
+          eventId: `evt_post_lock_${randomUUID()}`,
+          type: WebhookEventType.PAYMENT_SUCCEEDED,
+          paymentId: payment.paymentId,
+          amountCents: payment.amountCents,
+        });
+
+        // Wait deterministically until Postgres reports the webhook backend blocked on the row lock.
+        const deadline = Date.now() + 2_000;
+        let blockedOnLock = false;
+        while (Date.now() < deadline) {
+          const waitRes = await pool.query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt
+             FROM pg_stat_activity
+             WHERE datname = current_database()
+               AND pid <> pg_backend_pid()
+               AND wait_event_type = 'Lock'
+               AND query LIKE '%FROM payments%'`,
+          );
+          if ((waitRes.rows[0]?.cnt ?? 0) >= 1) {
+            blockedOnLock = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        expect(blockedOnLock).toBe(true);
+
+        // Advance the clock while the webhook is queued on FOR UPDATE, then release the lock.
+        fixedNowMs = postLockMs;
+        await lockClient.query('COMMIT');
+        lockReleased = true;
+      } finally {
+        if (!lockReleased) {
+          await lockClient.query('ROLLBACK').catch(() => {});
+        }
+        lockClient.release();
+        if (!lockReleased && whPromise) {
+          await whPromise.catch(() => {});
+        }
+      }
+
+      const whRes = await whPromise!;
+      expect(whRes.statusCode).toBe(200);
+      expect(WebhookAckResponse.parse(whRes.json()).result).toBe(WebhookEventResult.APPLIED);
+
+      const evRow = (
+        await pool.query<{ received_at: Date }>(
+          'SELECT received_at FROM webhook_events WHERE payment_id = $1',
+          [payment.paymentId],
+        )
+      ).rows[0]!;
+      const payRow = (
+        await pool.query<{ updated_at: Date }>('SELECT updated_at FROM payments WHERE id = $1', [
+          payment.paymentId,
+        ])
+      ).rows[0]!;
+      const ordRow = (
+        await pool.query<{ confirmed_at: Date }>('SELECT confirmed_at FROM orders WHERE id = $1', [
+          order.orderId,
+        ])
+      ).rows[0]!;
+
+      expect(evRow.received_at.getTime()).toBe(postLockMs);
+      expect(payRow.updated_at.getTime()).toBe(postLockMs);
+      expect(ordRow.confirmed_at.getTime()).toBe(postLockMs);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('returns admin webhookEvents ordered by serialized id ASC even when received_at is non-monotonic (f56b5c9)', async () => {
+    const baseMs = new Date('2027-06-02T12:00:00.000Z').getTime();
+    let fixedNowMs = baseMs;
+    const fixedClock: Clock = {
+      now: () => new Date(fixedNowMs),
+      offsetMs: () => 0,
+    };
+    const app = buildServer({
+      config: makeConfig(dbUrl),
+      pool,
+      clock: fixedClock,
+      version: '0.1.0',
+    });
+
+    try {
+      const adminCookie = await login(app, 'admin', 'admin1234');
+      const p1Cookie = await login(app, 'player1', 'player1234');
+      const offer = await createLiveNumberedOffer(app, adminCookie, fixedClock, 2);
+
+      const order = ReserveOrderResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/offers/${offer.id}/reserve`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+            headers: { 'idempotency-key': randomUUID() },
+            payload: { serials: [1] },
+          })
+        ).json(),
+      );
+      const payment = CheckoutResponse.parse(
+        (
+          await app.inject({
+            method: 'POST',
+            url: `/api/orders/${order.orderId}/checkout`,
+            cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+          })
+        ).json(),
+      );
+
+      const evtFirst = `evt_first_${randomUUID()}`;
+      const evtDup = `evt_dup_${randomUUID()}`;
+      const evtStale = `evt_stale_${randomUUID()}`;
+
+      // Deliver events with strictly decreasing received_at timestamps (e.g., clock reset / skew).
+      fixedNowMs = baseMs + 10_000;
+      const r1 = await sendSignedWebhook(app, {
+        eventId: evtFirst,
+        type: WebhookEventType.PAYMENT_SUCCEEDED,
+        paymentId: payment.paymentId,
+        amountCents: payment.amountCents,
+      });
+      expect(WebhookAckResponse.parse(r1.json()).result).toBe(WebhookEventResult.APPLIED);
+
+      fixedNowMs = baseMs + 1_000;
+      const r2 = await sendSignedWebhook(app, {
+        eventId: evtDup,
+        type: WebhookEventType.PAYMENT_SUCCEEDED,
+        paymentId: payment.paymentId,
+        amountCents: payment.amountCents,
+      });
+      expect(WebhookAckResponse.parse(r2.json()).result).toBe(WebhookEventResult.DUPLICATE);
+
+      fixedNowMs = baseMs + 500;
+      const r3 = await sendSignedWebhook(app, {
+        eventId: evtStale,
+        type: WebhookEventType.PAYMENT_FAILED,
+        paymentId: payment.paymentId,
+        amountCents: payment.amountCents,
+      });
+      expect(WebhookAckResponse.parse(r3.json()).result).toBe(WebhookEventResult.IGNORED_STALE);
+
+      const adminOrdersRes = await app.inject({
+        method: 'GET',
+        url: `/api/admin/orders?offerId=${offer.id}`,
+        cookies: { [SESSION_COOKIE_NAME]: adminCookie },
+      });
+      expect(adminOrdersRes.statusCode).toBe(200);
+      const adminOrders = AdminOrdersResponse.parse(adminOrdersRes.json());
+      expect(adminOrders.items).toHaveLength(1);
+
+      const events = adminOrders.items[0]!.webhookEvents;
+      expect(events.map((e) => e.result)).toEqual([
+        WebhookEventResult.APPLIED,
+        WebhookEventResult.DUPLICATE,
+        WebhookEventResult.IGNORED_STALE,
+      ]);
+      expect(events.map((e) => e.providerEventId)).toEqual([evtFirst, evtDup, evtStale]);
+      expect(Date.parse(events[0]!.receivedAt)).toBeGreaterThan(Date.parse(events[1]!.receivedAt));
+      expect(Date.parse(events[1]!.receivedAt)).toBeGreaterThan(Date.parse(events[2]!.receivedAt));
     } finally {
       await app.close();
     }
