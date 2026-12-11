@@ -10,13 +10,9 @@ import type { Clock } from '../src/clock.js';
 import type { AppConfig } from '../src/config.js';
 import { createPool } from '../src/db/pool.js';
 import { buildServer } from '../src/http/server.js';
+import { getTestDatabaseUrl } from './helpers/db-env.js';
 
-const databaseUrl = process.env.DATABASE_URL;
-const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
-
-if (!databaseUrl && requireDb) {
-  throw new Error('health.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true');
-}
+const databaseUrl = getTestDatabaseUrl('health.test.ts');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -326,6 +322,7 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
       headers: {
         authorization: 'Bearer raw-auth-token-123',
         cookie: 'dv_session=raw-cookie-token-456',
+        referer: 'http://localhost:8080/gift/raw-referer-gift-token-321',
         'x-test-token': 'raw-test-token-789',
         'x-api-key': 'raw-provider-api-key-000',
       },
@@ -337,10 +334,61 @@ describe('GET /api/health, request-id, cache headers, and SPA fallback', () => {
     expect(output).toContain('[Redacted]');
     expect(output).not.toContain('raw-auth-token-123');
     expect(output).not.toContain('raw-cookie-token-456');
+    expect(output).not.toContain('raw-referer-gift-token-321');
     expect(output).not.toContain('raw-test-token-789');
     expect(output).not.toContain('raw-provider-api-key-000');
     expect(output).not.toContain('raw-secret-password-999');
     expect(output).not.toContain('raw-set-cookie-000');
+  });
+
+  it('omits req.headers on real HTTP access logs so Referer gift tokens and x-signature are never logged', async () => {
+    const chunks: string[] = [];
+    const loggerStream = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(String(chunk));
+        cb();
+      },
+    });
+
+    const emptyPool = {
+      query: async () => ({ rows: [] }),
+    } as unknown as pg.Pool;
+
+    const app = buildServer({
+      config: makeConfig({ LOG_LEVEL: 'info' }),
+      pool: emptyPool,
+      clock: new FixedClock(new Date('2026-07-01T10:20:30.000Z')),
+      version: '0.1.0',
+      loggerStream,
+    });
+
+    const refererSecret = 'referer_secret_gift_token_987654321';
+    const sigHeader = 't=1,v1=abc';
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/health',
+      headers: {
+        referer: `http://localhost:8080/gift/${refererSecret}`,
+        'x-signature': sigHeader,
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    await app.close();
+
+    const output = chunks.join('');
+    expect(output).not.toContain(refererSecret);
+    expect(output).not.toContain(sigHeader);
+
+    const parsedLogs = output
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { req?: Record<string, unknown> });
+    const reqLog = parsedLogs.find((entry) => entry.req !== undefined)?.req;
+    expect(reqLog).toBeDefined();
+    expect(reqLog?.method).toBe('GET');
+    expect(reqLog?.url).toBe('/api/health');
+    expect(reqLog?.remoteAddress).toBeDefined();
+    expect(reqLog?.headers).toBeUndefined();
   });
 
   it('scrubs raw gift bearer tokens from HTTP access logs on /gift/:token', async () => {

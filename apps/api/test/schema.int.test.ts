@@ -3,16 +3,9 @@ import path from 'node:path';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runMigrations } from '../src/db/migrate.js';
+import { getTestDatabaseUrl } from './helpers/db-env.js';
 
-const databaseUrl = process.env.DATABASE_URL;
-const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
-
-if (!databaseUrl) {
-  if (requireDb) {
-    throw new Error('schema.int.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true');
-  }
-  console.warn('Skipping schema.int.test.ts: DATABASE_URL is unset');
-}
+const databaseUrl = getTestDatabaseUrl('schema.int.test.ts');
 
 async function expectPgErrorCode(promise: Promise<unknown>, expectedCode: string): Promise<void> {
   let caught: unknown;

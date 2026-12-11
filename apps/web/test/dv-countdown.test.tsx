@@ -62,4 +62,41 @@ describe('DvCountdown & formatRemainingDuration', () => {
     });
     expect(onElapsed).toHaveBeenCalledTimes(1);
   });
+
+  it('invokes the latest onElapsed callback without stale closures after re-render', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-11T01:00:00.000Z'));
+
+    const serverTimeIso = '2026-12-11T01:00:00.000Z';
+    const targetIso = '2026-12-11T01:00:02.000Z';
+    const initialCallback = vi.fn();
+    const updatedCallback = vi.fn();
+
+    const { rerender } = render(
+      <MantineProvider theme={dropVaultTheme} forceColorScheme="dark">
+        <DvCountdown
+          targetIso={targetIso}
+          serverTimeIso={serverTimeIso}
+          onElapsed={initialCallback}
+        />
+      </MantineProvider>,
+    );
+
+    rerender(
+      <MantineProvider theme={dropVaultTheme} forceColorScheme="dark">
+        <DvCountdown
+          targetIso={targetIso}
+          serverTimeIso={serverTimeIso}
+          onElapsed={updatedCallback}
+        />
+      </MantineProvider>,
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(2500);
+    });
+
+    expect(initialCallback).not.toHaveBeenCalled();
+    expect(updatedCallback).toHaveBeenCalledTimes(1);
+  });
 });

@@ -7,6 +7,9 @@ import {
   OfferInvariantsResponse,
   OfferSummaryDto,
   ReserveOrderResponse,
+  TestCreatePlayersResponse,
+  WebhookAckResponse,
+  WebhookEventResult,
   buildCheckoutPayUrlCanonical,
 } from '@dropvault/shared';
 import pg from 'pg';
@@ -19,15 +22,9 @@ import { createPool } from '../src/db/pool.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { buildServer } from '../src/http/server.js';
 import { signWebhookHeader } from '../src/payments/signing.js';
+import { getTestDatabaseUrl } from './helpers/db-env.js';
 
-const databaseUrl = process.env.DATABASE_URL;
-const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
-
-if (!databaseUrl && requireDb) {
-  throw new Error(
-    'inventory-reserve-checkout.int.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true',
-  );
-}
+const databaseUrl = getTestDatabaseUrl('inventory-reserve-checkout.int.test.ts');
 
 const WEBHOOK_SECRET = 'a'.repeat(32);
 const TEST_TOKEN = 'c'.repeat(32);
@@ -760,7 +757,7 @@ describe.skipIf(!databaseUrl)('Inventory reserve & checkout integration', () => 
         paymentId: pay2.paymentId,
         amountCents: pay2.amountCents,
       });
-      await app.inject({
+      const whFailRes = await app.inject({
         method: 'POST',
         url: '/api/webhooks/payments',
         headers: {
@@ -769,6 +766,26 @@ describe.skipIf(!databaseUrl)('Inventory reserve & checkout integration', () => 
         },
         payload: failBody,
       });
+      expect(whFailRes.statusCode).toBe(200);
+      expect(WebhookAckResponse.parse(whFailRes.json()).result).toBe(WebhookEventResult.APPLIED);
+
+      // Checkout invalid UUID -> 400 VALIDATION_FAILED; unknown UUID -> 404 NOT_FOUND
+      const badUuidCheckout = await app.inject({
+        method: 'POST',
+        url: '/api/orders/not-a-uuid/checkout',
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+      });
+      expect(badUuidCheckout.statusCode).toBe(400);
+      expect(ErrorBody.parse(badUuidCheckout.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+
+      const unknownUuidCheckout = await app.inject({
+        method: 'POST',
+        url: `/api/orders/${randomUUID()}/checkout`,
+        cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+      });
+      expect(unknownUuidCheckout.statusCode).toBe(404);
+      expect(ErrorBody.parse(unknownUuidCheckout.json()).code).toBe(ErrorCode.NOT_FOUND);
+
       fixedNowMs = ord2ExpMs - 10_000;
       const coFailed = await app.inject({
         method: 'POST',
@@ -777,6 +794,135 @@ describe.skipIf(!databaseUrl)('Inventory reserve & checkout integration', () => 
       });
       expect(coFailed.statusCode).toBe(409);
       expect(ErrorBody.parse(coFailed.json()).code).toBe(ErrorCode.CONFLICT);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('allocates 5 distinct serials and rejects 15 SOLD_OUT across 20 concurrent numbered any-available reserves', async () => {
+    const clock = new ControllableClock();
+    const app = buildServer({ config: makeConfig(dbUrl), pool, clock, version: '0.1.0' });
+
+    try {
+      const adminCookie = await login(app, 'admin', 'admin1234');
+      const offer = await createOffer(app, adminCookie, clock, {
+        title: 'Concurrent Any-Available Numbered Drop',
+        stockType: 'numbered',
+        totalStock: 5,
+        perPlayerLimit: 1,
+      });
+
+      const playersRes = await app.inject({
+        method: 'POST',
+        url: '/__test/players',
+        headers: { 'x-test-token': TEST_TOKEN },
+        payload: { count: 20, prefix: 'any_num' },
+      });
+      expect(playersRes.statusCode).toBe(201);
+      const players = TestCreatePlayersResponse.parse(playersRes.json()).players;
+
+      const responses = await Promise.all(
+        players.map((player) =>
+          app.inject({
+            method: 'POST',
+            url: `/api/offers/${offer.id}/reserve`,
+            cookies: { [SESSION_COOKIE_NAME]: player.cookie.split('=')[1]! },
+            headers: { 'idempotency-key': randomUUID() },
+            payload: { quantity: 1 },
+          }),
+        ),
+      );
+
+      expect(responses.every((r) => r.statusCode < 500)).toBe(true);
+      const wins = responses.filter((r) => r.statusCode === 201);
+      const conflicts = responses.filter((r) => r.statusCode === 409);
+
+      expect(wins).toHaveLength(5);
+      expect(conflicts).toHaveLength(15);
+      for (const c of conflicts) {
+        expect(ErrorBody.parse(c.json()).code).toBe(ErrorCode.SOLD_OUT);
+      }
+
+      const claimedSerials = wins
+        .map((w) => ReserveOrderResponse.parse(w.json()).serials)
+        .flatMap((s) => s ?? []);
+      expect(claimedSerials).toHaveLength(5);
+      expect(new Set(claimedSerials)).toEqual(new Set([1, 2, 3, 4, 5]));
+
+      const inv = OfferInvariantsResponse.parse(
+        (
+          await app.inject({
+            method: 'GET',
+            url: `/__test/invariants/${offer.id}`,
+            headers: { 'x-test-token': TEST_TOKEN },
+          })
+        ).json(),
+      );
+      expect(inv.ok).toBe(true);
+      expect(inv.diffs).toEqual([]);
+      expect(inv.recomputed.ordersReserved).toBe(5);
+      expect(inv.recomputed.unitsReserved).toBe(5);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('prevents deadlocks on parallel overlapping reversed-order multi-serial reserves ([1, 2] vs [2, 1])', async () => {
+    const clock = new ControllableClock();
+    const app = buildServer({ config: makeConfig(dbUrl), pool, clock, version: '0.1.0' });
+
+    try {
+      const adminCookie = await login(app, 'admin', 'admin1234');
+      const p1Cookie = await login(app, 'player1', 'player1234');
+      const p2Cookie = await login(app, 'player2', 'player1234');
+
+      const offer = await createOffer(app, adminCookie, clock, {
+        title: 'Reversed Multi-Serial Lock Order Drop',
+        stockType: 'numbered',
+        totalStock: 4,
+        perPlayerLimit: 2,
+      });
+
+      const [r1, r2] = await Promise.all([
+        app.inject({
+          method: 'POST',
+          url: `/api/offers/${offer.id}/reserve`,
+          cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+          headers: { 'idempotency-key': randomUUID() },
+          payload: { serials: [1, 2] },
+        }),
+        app.inject({
+          method: 'POST',
+          url: `/api/offers/${offer.id}/reserve`,
+          cookies: { [SESSION_COOKIE_NAME]: p2Cookie },
+          headers: { 'idempotency-key': randomUUID() },
+          payload: { serials: [2, 1] },
+        }),
+      ]);
+
+      expect(r1.statusCode).toBeLessThan(500);
+      expect(r2.statusCode).toBeLessThan(500);
+
+      const sorted = [r1, r2].sort((a, b) => a.statusCode - b.statusCode);
+      expect(sorted.map((r) => r.statusCode)).toEqual([201, 409]);
+
+      const winner = ReserveOrderResponse.parse(sorted[0]!.json());
+      expect(winner.serials).toEqual([1, 2]);
+      expect(ErrorBody.parse(sorted[1]!.json()).code).toBe(ErrorCode.SERIAL_TAKEN);
+
+      const inv = OfferInvariantsResponse.parse(
+        (
+          await app.inject({
+            method: 'GET',
+            url: `/__test/invariants/${offer.id}`,
+            headers: { 'x-test-token': TEST_TOKEN },
+          })
+        ).json(),
+      );
+      expect(inv.ok).toBe(true);
+      expect(inv.diffs).toEqual([]);
+      expect(inv.recomputed.ordersReserved).toBe(2);
+      expect(inv.recomputed.unitsReserved).toBe(2);
     } finally {
       await app.close();
     }

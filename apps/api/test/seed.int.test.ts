@@ -7,16 +7,9 @@ import type { Clock } from '../src/clock.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createPool } from '../src/db/pool.js';
 import { seedDatabase } from '../src/db/seed.js';
+import { getTestDatabaseUrl } from './helpers/db-env.js';
 
-const databaseUrl = process.env.DATABASE_URL;
-const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
-
-if (!databaseUrl) {
-  if (requireDb) {
-    throw new Error('seed.int.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true');
-  }
-  console.warn('Skipping seed.int.test.ts: DATABASE_URL is unset');
-}
+const databaseUrl = getTestDatabaseUrl('seed.int.test.ts');
 
 class FakeClock implements Clock {
   constructor(private current: Date) {}

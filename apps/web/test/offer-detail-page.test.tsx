@@ -471,6 +471,7 @@ describe('OfferDetailPage', () => {
 
   it('stops 2s polling on OfferDetailPage when offer endpoint returns 404', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    let view: ReturnType<typeof renderOfferPage> | undefined;
     try {
       let offerCalls = 0;
 
@@ -488,21 +489,23 @@ describe('OfferDetailPage', () => {
         throw new Error(`Unexpected fetch URL: ${url}`);
       });
 
-      const { qc } = renderOfferPage();
+      view = renderOfferPage();
 
       expect(await screen.findByText('Offer not found')).toBeInTheDocument();
       expect(offerCalls).toBe(1);
 
       await vi.advanceTimersByTimeAsync(5_000);
       expect(offerCalls).toBe(1);
-      qc.clear();
     } finally {
+      view?.qc.clear();
+      view?.unmount();
       vi.useRealTimers();
     }
   });
 
   it('continues 2s polling on OfferDetailPage through transient 503 and recovers automatically', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    let view: ReturnType<typeof renderOfferPage> | undefined;
     try {
       let offerCalls = 0;
 
@@ -523,7 +526,7 @@ describe('OfferDetailPage', () => {
         throw new Error(`Unexpected fetch URL: ${url}`);
       });
 
-      const { qc } = renderOfferPage();
+      view = renderOfferPage();
 
       expect(await screen.findByText('Offer service busy')).toBeInTheDocument();
       expect(offerCalls).toBe(1);
@@ -531,8 +534,9 @@ describe('OfferDetailPage', () => {
       await vi.advanceTimersByTimeAsync(2_100);
       expect(await screen.findByText('Obsidian Founder Crate')).toBeInTheDocument();
       expect(offerCalls).toBeGreaterThanOrEqual(2);
-      qc.clear();
     } finally {
+      view?.qc.clear();
+      view?.unmount();
       vi.useRealTimers();
     }
   });

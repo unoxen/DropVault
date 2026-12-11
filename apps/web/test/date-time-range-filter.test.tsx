@@ -126,33 +126,60 @@ describe('DateTimeRangeFilter', () => {
   });
 
   it('supports fine -1m/+1m steppers, quick presets, and Escape without emitting', async () => {
-    const user = userEvent.setup();
-    const onChangeSpy = vi.fn();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const baseFrom = new Date(2026, 5, 15, 10, 30, 0, 0);
+    const baseTo = new Date(2026, 5, 15, 11, 30, 0, 0);
+    vi.setSystemTime(baseFrom);
 
-    renderFilter({}, onChangeSpy);
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const onChangeSpy = vi.fn();
 
-    await user.click(screen.getByRole('button', { name: /Any opening time/i }));
-    const dialog = screen.getByRole('dialog', { name: 'Opening time range' });
+      renderFilter({}, onChangeSpy);
 
-    // Apply Next 1h preset then adjust From minute via +1m / -1m steppers
-    await user.click(within(dialog).getByRole('button', { name: 'Next 1h' }));
-    await user.click(within(dialog).getByRole('button', { name: 'Increase minute' }));
-    await user.click(within(dialog).getByRole('button', { name: 'Decrease minute' }));
+      await user.click(screen.getByRole('button', { name: /Any opening time/i }));
+      const dialog = screen.getByRole('dialog', { name: 'Opening time range' });
 
-    // Press Escape to dismiss without calling onChange
-    await user.keyboard('{Escape}');
-    expect(onChangeSpy).not.toHaveBeenCalled();
+      // Apply Next 1h preset then adjust From minute via +1m / -1m steppers
+      await user.click(within(dialog).getByRole('button', { name: 'Next 1h' }));
+      const fromEndpoint = within(dialog).getByRole('button', { name: /From \(start\)/i });
+      expect(fromEndpoint).toHaveTextContent('Jun 15, 10:30');
 
-    // Re-open, click Next 1h, and Apply -> emits a ~1h range
-    await user.click(screen.getByRole('button', { name: /Any opening time/i }));
-    const dialog2 = screen.getByRole('dialog', { name: 'Opening time range' });
-    await user.click(within(dialog2).getByRole('button', { name: 'Next 1h' }));
-    await user.click(within(dialog2).getByRole('button', { name: 'Apply' }));
+      await user.click(within(dialog).getByRole('button', { name: 'Increase minute' }));
+      expect(fromEndpoint).toHaveTextContent('Jun 15, 10:31');
 
-    expect(onChangeSpy).toHaveBeenCalledTimes(1);
-    const emitted = onChangeSpy.mock.calls[0]![0] as DateTimeRangeValue;
-    const diffMs = Date.parse(emitted.to!) - Date.parse(emitted.from!);
-    expect(diffMs).toBe(60 * 60_000);
+      await user.click(within(dialog).getByRole('button', { name: 'Decrease minute' }));
+      expect(fromEndpoint).toHaveTextContent('Jun 15, 10:30');
+
+      // Press Escape to dismiss without calling onChange
+      await user.keyboard('{Escape}');
+      expect(onChangeSpy).not.toHaveBeenCalled();
+
+      // Re-open, click Next 1h, step +1m, and Apply -> emits from shifted by +60_000ms
+      await user.click(screen.getByRole('button', { name: /Any opening time/i }));
+      const dialog2 = screen.getByRole('dialog', { name: 'Opening time range' });
+      await user.click(within(dialog2).getByRole('button', { name: 'Next 1h' }));
+      await user.click(within(dialog2).getByRole('button', { name: 'Increase minute' }));
+      await user.click(within(dialog2).getByRole('button', { name: 'Apply' }));
+
+      expect(onChangeSpy).toHaveBeenCalledTimes(1);
+      const emittedPlus = onChangeSpy.mock.calls[0]![0] as DateTimeRangeValue;
+      expect(Date.parse(emittedPlus.from!) - baseFrom.getTime()).toBe(60_000);
+      expect(emittedPlus.to).toBe(baseTo.toISOString());
+
+      // Re-open, step -1m, and Apply -> shifts back by -60_000ms (exact 1h range)
+      await user.click(screen.getByRole('button', { name: /Jun 15, 10:31/i }));
+      const dialog3 = screen.getByRole('dialog', { name: 'Opening time range' });
+      await user.click(within(dialog3).getByRole('button', { name: 'Decrease minute' }));
+      await user.click(within(dialog3).getByRole('button', { name: 'Apply' }));
+
+      expect(onChangeSpy).toHaveBeenCalledTimes(2);
+      const emittedMinus = onChangeSpy.mock.calls[1]![0] as DateTimeRangeValue;
+      expect(Date.parse(emittedMinus.from!) - Date.parse(emittedPlus.from!)).toBe(-60_000);
+      expect(Date.parse(emittedMinus.to!) - Date.parse(emittedMinus.from!)).toBe(60 * 60_000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('portals the dialog outside DvCard so Card overflow:hidden does not clip it', async () => {

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { Writable } from 'node:stream';
 import {
   AdminOrdersResponse,
   CheckoutResponse,
@@ -26,20 +27,14 @@ import type { RefundProviderClient } from '../src/jobs/refunds.js';
 import { ReservationSweeper } from '../src/jobs/sweeper.js';
 import { signWebhookHeader } from '../src/payments/signing.js';
 import { computeOfferInvariants } from '../src/services/invariants.js';
+import { getTestDatabaseUrl } from './helpers/db-env.js';
 
-const databaseUrl = process.env.DATABASE_URL;
-const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
-
-if (!databaseUrl && requireDb) {
-  throw new Error(
-    'webhooks-refunds.int.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true',
-  );
-}
+const databaseUrl = getTestDatabaseUrl('webhooks-refunds.int.test.ts');
 
 const WEBHOOK_SECRET = 'a'.repeat(32);
 const TEST_TOKEN = 'c'.repeat(32);
 
-function makeConfig(dbUrl: string): AppConfig {
+function makeConfig(dbUrl: string, overrides: Partial<AppConfig> = {}): AppConfig {
   return {
     APP_ENV: 'local',
     PORT: 3000,
@@ -56,6 +51,7 @@ function makeConfig(dbUrl: string): AppConfig {
     RESERVATION_TTL_SECONDS: 420,
     GIFT_CLAIM_TTL_HOURS: 72,
     SESSION_TTL_HOURS: 24,
+    ...overrides,
   };
 }
 
@@ -1146,5 +1142,131 @@ describe.skipIf(!databaseUrl)('Webhooks & auto-refund integration', () => {
     } finally {
       await app.close();
     }
+  });
+
+  it('rejects a validly signed but schema-invalid webhook with 400 VALIDATION_FAILED and zero DB writes', async () => {
+    const clock = new ControllableClock();
+    const app = buildServer({ config: makeConfig(dbUrl), pool, clock, version: '0.1.0' });
+
+    try {
+      const eventsBefore = (
+        await pool.query<{ cnt: number }>('SELECT COUNT(*)::int AS cnt FROM webhook_events')
+      ).rows[0]!.cnt;
+
+      const rawInvalid = JSON.stringify({
+        eventId: 'evt_schema_invalid',
+        type: 'payment.unknown_type',
+        paymentId: 'not-a-uuid',
+        amountCents: -100,
+      });
+      const sig = signWebhookHeader(WEBHOOK_SECRET, rawInvalid, Math.floor(Date.now() / 1000));
+
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/webhooks/payments',
+        headers: {
+          'content-type': 'application/json',
+          'x-signature': sig,
+        },
+        payload: rawInvalid,
+      });
+      expect(res.statusCode).toBe(400);
+      expect(ErrorBody.parse(res.json()).code).toBe(ErrorCode.VALIDATION_FAILED);
+
+      const eventsAfter = (
+        await pool.query<{ cnt: number }>('SELECT COUNT(*)::int AS cnt FROM webhook_events')
+      ).rows[0]!.cnt;
+      expect(eventsAfter).toBe(eventsBefore);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('gates raw gift claimUrl in gift.link_issued logs to non-production environments', async () => {
+    const clock = new ControllableClock();
+
+    const runGiftConfirm = async (appEnv: 'local' | 'production') => {
+      const logChunks: string[] = [];
+      const loggerStream = new Writable({
+        write(chunk, _enc, cb) {
+          logChunks.push(String(chunk));
+          cb();
+        },
+      });
+
+      const app = buildServer({
+        config: makeConfig(dbUrl, {
+          APP_ENV: appEnv,
+          LOG_LEVEL: 'info',
+          TEST_CONTROLS: appEnv !== 'production',
+          TEST_CONTROL_TOKEN: appEnv !== 'production' ? TEST_TOKEN : undefined,
+        }),
+        pool,
+        clock,
+        version: '0.1.0',
+        loggerStream,
+      });
+
+      try {
+        const adminCookie = await login(app, 'admin', 'admin1234');
+        const p1Cookie = await login(app, 'player1', 'player1234');
+        const offer = await createLiveNumberedOffer(app, adminCookie, clock, 2);
+
+        const reserveRes = await app.inject({
+          method: 'POST',
+          url: `/api/offers/${offer.id}/reserve`,
+          cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+          headers: { 'idempotency-key': randomUUID() },
+          payload: { serials: [1], recipientUsername: 'player2' },
+        });
+        expect(reserveRes.statusCode).toBe(201);
+        const order = ReserveOrderResponse.parse(reserveRes.json());
+
+        const checkoutRes = await app.inject({
+          method: 'POST',
+          url: `/api/orders/${order.orderId}/checkout`,
+          cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+        });
+        expect(checkoutRes.statusCode).toBe(201);
+        const payment = CheckoutResponse.parse(checkoutRes.json());
+
+        const whRes = await sendSignedWebhook(app, {
+          eventId: `evt_gift_env_${appEnv}_${randomUUID()}`,
+          type: WebhookEventType.PAYMENT_SUCCEEDED,
+          paymentId: payment.paymentId,
+          amountCents: payment.amountCents,
+        });
+        expect(whRes.statusCode).toBe(200);
+        expect(WebhookAckResponse.parse(whRes.json()).result).toBe(WebhookEventResult.APPLIED);
+
+        const claimRows = await pool.query<{ order_id: string }>(
+          'SELECT order_id FROM gift_claims WHERE order_id = $1',
+          [order.orderId],
+        );
+        expect(claimRows.rows).toHaveLength(1);
+
+        const parsedLogs = logChunks
+          .join('')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        const giftLog = parsedLogs.find(
+          (entry) => entry.event === 'gift.link_issued' && entry.orderId === order.orderId,
+        );
+        expect(giftLog).toBeDefined();
+        expect(giftLog?.recipient).toBe('player2');
+        return { giftLog: giftLog!, rawOutput: logChunks.join('') };
+      } finally {
+        await app.close();
+      }
+    };
+
+    const localRes = await runGiftConfirm('local');
+    expect(typeof localRes.giftLog.claimUrl).toBe('string');
+    expect(String(localRes.giftLog.claimUrl)).toMatch(/^http:\/\/localhost:5173\/gift\/[^/]+$/);
+
+    const prodRes = await runGiftConfirm('production');
+    expect(prodRes.giftLog.claimUrl).toBeUndefined();
+    expect(prodRes.rawOutput).not.toContain('/gift/');
   });
 });

@@ -6,16 +6,9 @@ import { SystemClock } from '../src/clock.js';
 import type { AppConfig } from '../src/config.js';
 import { createPool, withTransaction } from '../src/db/pool.js';
 import { buildServer } from '../src/http/server.js';
+import { getTestDatabaseUrl } from './helpers/db-env.js';
 
-const databaseUrl = process.env.DATABASE_URL;
-const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
-
-if (!databaseUrl) {
-  if (requireDb) {
-    throw new Error('pool.int.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true');
-  }
-  console.warn('Skipping pool.int.test.ts: DATABASE_URL is unset');
-}
+const databaseUrl = getTestDatabaseUrl('pool.int.test.ts');
 
 describe.skipIf(!databaseUrl)('createPool and withTransaction integration', () => {
   const tempDbName = `dropvault_pool_${randomUUID().replace(/-/g, '')}`;

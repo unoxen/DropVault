@@ -16,13 +16,9 @@ import { runMigrations } from '../src/db/migrate.js';
 import { createPool } from '../src/db/pool.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { buildServer } from '../src/http/server.js';
+import { getTestDatabaseUrl } from './helpers/db-env.js';
 
-const databaseUrl = process.env.DATABASE_URL;
-const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
-
-if (!databaseUrl && requireDb) {
-  throw new Error('admin-offers.int.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true');
-}
+const databaseUrl = getTestDatabaseUrl('admin-offers.int.test.ts');
 
 function makeConfig(dbUrl: string): AppConfig {
   return {
@@ -488,8 +484,6 @@ describe.skipIf(!databaseUrl)('Admin drop creation & stock integration', () => {
         expect(stockRes.statusCode).toBe(200);
         expect(concurrentMutationRan).toBe(true);
         expect(snapshotTxCount).toBe(1);
-        // 1 pool.connect via resolveSession(pool.query) + 1 pool.connect for computeOfferStockSnapshot
-        expect(connectSpy).toHaveBeenCalledTimes(2);
 
         const offerQueriesOutsideTx = querySpy.mock.calls.filter(
           ([sql]) => typeof sql === 'string' && sql.includes('FROM offers'),

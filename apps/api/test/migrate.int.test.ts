@@ -5,16 +5,9 @@ import path from 'node:path';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runMigrations } from '../src/db/migrate.js';
+import { getTestDatabaseUrl } from './helpers/db-env.js';
 
-const databaseUrl = process.env.DATABASE_URL;
-const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
-
-if (!databaseUrl) {
-  if (requireDb) {
-    throw new Error('migrate.int.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true');
-  }
-  console.warn('Skipping migrate.int.test.ts: DATABASE_URL is unset');
-}
+const databaseUrl = getTestDatabaseUrl('migrate.int.test.ts');
 
 describe.skipIf(!databaseUrl)('runMigrations integration', () => {
   const suffix = randomUUID().replace(/-/g, '');

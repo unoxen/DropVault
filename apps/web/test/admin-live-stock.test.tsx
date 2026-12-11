@@ -83,7 +83,7 @@ function renderLiveStock(initialEntry = '/admin/stock') {
     defaultOptions: { queries: { retry: false } },
   });
 
-  return render(
+  const rendered = render(
     <AppProviders queryClient={qc}>
       <MemoryRouter initialEntries={[initialEntry]}>
         <LocationProbe />
@@ -95,6 +95,8 @@ function renderLiveStock(initialEntry = '/admin/stock') {
       </MemoryRouter>
     </AppProviders>,
   );
+
+  return { ...rendered, qc };
 }
 
 describe('AdminLiveStockPage', () => {
@@ -328,6 +330,7 @@ describe('AdminLiveStockPage', () => {
 
   it('polls stock endpoint every 2s automatically and filters drop list by search and state', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    let view: ReturnType<typeof renderLiveStock> | undefined;
     try {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       const offerListUrls: string[] = [];
@@ -365,7 +368,7 @@ describe('AdminLiveStockPage', () => {
         throw new Error(`Unexpected fetch URL: ${url}`);
       });
 
-      renderLiveStock();
+      view = renderLiveStock();
 
       expect(await screen.findByText('Reconciled')).toBeInTheDocument();
       expect(screen.getByText('70')).toBeInTheDocument();
@@ -392,12 +395,15 @@ describe('AdminLiveStockPage', () => {
         expect(offerListUrls.some((u) => u.includes('state=live'))).toBe(true);
       });
     } finally {
+      view?.qc.clear();
+      view?.unmount();
       vi.useRealTimers();
     }
   });
 
   it('polls stock endpoint but does not re-poll fallback GET /api/offers/:id for deep-linked offers', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    let view: ReturnType<typeof renderLiveStock> | undefined;
     try {
       let offerDetailCalls = 0;
       let stockCalls = 0;
@@ -439,7 +445,7 @@ describe('AdminLiveStockPage', () => {
         throw new Error(`Unexpected fetch URL: ${url}`);
       });
 
-      renderLiveStock(`/admin/stock?offerId=${DEEP_OFFER.id}`);
+      view = renderLiveStock(`/admin/stock?offerId=${DEEP_OFFER.id}`);
 
       expect(await screen.findByRole('heading', { name: 'Deep Link Relic' })).toBeInTheDocument();
       expect(screen.getByText('Reconciled')).toBeInTheDocument();
@@ -456,6 +462,8 @@ describe('AdminLiveStockPage', () => {
         '150',
       );
     } finally {
+      view?.qc.clear();
+      view?.unmount();
       vi.useRealTimers();
     }
   });
@@ -467,6 +475,7 @@ describe('AdminLiveStockPage', () => {
     'stops 2s polling on terminal $status error and allows manual Retry',
     async ({ status, code, message }) => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
+      let view: ReturnType<typeof renderLiveStock> | undefined;
       try {
         const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
         let stockCalls = 0;
@@ -493,7 +502,7 @@ describe('AdminLiveStockPage', () => {
           throw new Error(`Unexpected fetch URL: ${url}`);
         });
 
-        renderLiveStock();
+        view = renderLiveStock();
 
         expect(await screen.findByText('Unable to load live stock')).toBeInTheDocument();
         expect(screen.getByText(message)).toBeInTheDocument();
@@ -511,6 +520,8 @@ describe('AdminLiveStockPage', () => {
           expect(stockCalls).toBe(2);
         });
       } finally {
+        view?.qc.clear();
+        view?.unmount();
         vi.useRealTimers();
       }
     },
@@ -518,6 +529,7 @@ describe('AdminLiveStockPage', () => {
 
   it('continues 2s polling after transient 503 error and recovers automatically', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    let view: ReturnType<typeof renderLiveStock> | undefined;
     try {
       let stockCalls = 0;
 
@@ -556,7 +568,7 @@ describe('AdminLiveStockPage', () => {
         throw new Error(`Unexpected fetch URL: ${url}`);
       });
 
-      renderLiveStock();
+      view = renderLiveStock();
 
       expect(await screen.findByText('Unable to load live stock')).toBeInTheDocument();
       expect(stockCalls).toBe(1);
@@ -567,6 +579,8 @@ describe('AdminLiveStockPage', () => {
       });
       expect(await screen.findByText('Reconciled')).toBeInTheDocument();
     } finally {
+      view?.qc.clear();
+      view?.unmount();
       vi.useRealTimers();
     }
   });

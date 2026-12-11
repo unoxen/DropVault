@@ -253,9 +253,11 @@ describe('04-expiry', () => {
         expect(inv.recomputed.ordersReserved).toBe(1);
         expect(inv.recomputed.usageHeld).toBe(1);
         expect(inv.recomputed.ordersConfirmed).toBe(0);
-      } finally {
+
         const reset = await api.test.resetClock();
         expect(reset.offsetMs).toBe(0);
+      } finally {
+        await api.test.resetClock().catch(() => {});
       }
     }
 

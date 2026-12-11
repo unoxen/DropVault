@@ -509,6 +509,7 @@ describe('OrderDetailPage & MyPurchasesPage', () => {
 
   it('stops 1s polling on OrderDetailPage when order fetch returns 401 after an initial reserved state', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    let view: ReturnType<typeof renderOrdersApp> | undefined;
     try {
       let orderCalls = 0;
 
@@ -532,7 +533,7 @@ describe('OrderDetailPage & MyPurchasesPage', () => {
         throw new Error(`Unexpected fetch URL: ${url}`);
       });
 
-      const { qc } = renderOrdersApp(`/orders/${ORDER_ID}`);
+      view = renderOrdersApp(`/orders/${ORDER_ID}`);
 
       expect(
         await screen.findByText(/waiting for signed payment webhook confirmation/i),
@@ -547,14 +548,16 @@ describe('OrderDetailPage & MyPurchasesPage', () => {
 
       await vi.advanceTimersByTimeAsync(3_500);
       expect(orderCalls).toBe(2);
-      qc.clear();
     } finally {
+      view?.qc.clear();
+      view?.unmount();
       vi.useRealTimers();
     }
   });
 
   it('continues 1s polling on OrderDetailPage through transient 503 and recovers when webhook confirms', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    let view: ReturnType<typeof renderOrdersApp> | undefined;
     try {
       let orderCalls = 0;
 
@@ -592,7 +595,7 @@ describe('OrderDetailPage & MyPurchasesPage', () => {
         throw new Error(`Unexpected fetch URL: ${url}`);
       });
 
-      const { qc } = renderOrdersApp(`/orders/${ORDER_ID}`);
+      view = renderOrdersApp(`/orders/${ORDER_ID}`);
 
       expect(
         await screen.findByText(/waiting for signed payment webhook confirmation/i),
@@ -608,9 +611,30 @@ describe('OrderDetailPage & MyPurchasesPage', () => {
       await vi.advanceTimersByTimeAsync(1_100);
       expect(await screen.findByText('rcpt_recovered_503')).toBeInTheDocument();
       expect(orderCalls).toBe(3);
-      qc.clear();
     } finally {
+      view?.qc.clear();
+      view?.unmount();
       vi.useRealTimers();
     }
+  });
+
+  it('does not render empty-state card under error alert when GET /api/orders fails on MyPurchasesPage', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') return makeJsonResponse(200, { user: AUTH_USER });
+      if (url === '/api/orders') {
+        return makeJsonResponse(503, {
+          code: 'SERVER_BUSY',
+          message: 'Database busy',
+          requestId: 'req-orders-503',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderOrdersApp('/orders');
+
+    expect(await screen.findByText('Database busy')).toBeInTheDocument();
+    expect(screen.queryByText('No orders in this view')).not.toBeInTheDocument();
   });
 });

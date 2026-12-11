@@ -21,6 +21,7 @@ import {
   TestClockResponse,
   TestCreatePlayersResponse,
   WebhookAckResponse,
+  WebhookEventResult,
   WebhookEventType,
 } from '@dropvault/shared';
 import pg from 'pg';
@@ -33,15 +34,9 @@ import { createPool } from '../src/db/pool.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { buildServer } from '../src/http/server.js';
 import { signWebhookHeader } from '../src/payments/signing.js';
+import { getTestDatabaseUrl } from './helpers/db-env.js';
 
-const databaseUrl = process.env.DATABASE_URL;
-const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
-
-if (!databaseUrl && requireDb) {
-  throw new Error(
-    'orders-gifts-admin-testcontrols.int.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true',
-  );
-}
+const databaseUrl = getTestDatabaseUrl('orders-gifts-admin-testcontrols.int.test.ts');
 
 const WEBHOOK_SECRET = 'a'.repeat(32);
 const TEST_TOKEN = 'c'.repeat(32);
@@ -555,12 +550,14 @@ describe.skipIf(!databaseUrl)(
             })
           ).json(),
         );
-        await sendSignedWebhook(app, {
+        const whGift2 = await sendSignedWebhook(app, {
           eventId: `evt_g2_${randomUUID()}`,
           type: WebhookEventType.PAYMENT_SUCCEEDED,
           paymentId: pay2.paymentId,
           amountCents: pay2.amountCents,
         });
+        expect(whGift2.statusCode).toBe(200);
+        expect(WebhookAckResponse.parse(whGift2.json()).result).toBe(WebhookEventResult.APPLIED);
 
         const logLines2 = logChunks
           .join('')
@@ -718,12 +715,14 @@ describe.skipIf(!databaseUrl)(
             })
           ).json(),
         );
-        await sendSignedWebhook(app, {
+        const whSelf = await sendSignedWebhook(app, {
           eventId: `evt_self_${randomUUID()}`,
           type: WebhookEventType.PAYMENT_SUCCEEDED,
           paymentId: selfPay.paymentId,
           amountCents: selfPay.amountCents,
         });
+        expect(whSelf.statusCode).toBe(200);
+        expect(WebhookAckResponse.parse(whSelf.json()).result).toBe(WebhookEventResult.APPLIED);
 
         const p3SelfAfter = OrderDetailResponse.parse(
           (
@@ -790,12 +789,14 @@ describe.skipIf(!databaseUrl)(
             })
           ).json(),
         );
-        await sendSignedWebhook(app, {
+        const whAdm1 = await sendSignedWebhook(app, {
           eventId: `evt_adm1_${randomUUID()}`,
           type: WebhookEventType.PAYMENT_SUCCEEDED,
           paymentId: pay1.paymentId,
           amountCents: pay1.amountCents,
         });
+        expect(whAdm1.statusCode).toBe(200);
+        expect(WebhookAckResponse.parse(whAdm1.json()).result).toBe(WebhookEventResult.APPLIED);
 
         const o2 = ReserveOrderResponse.parse(
           (
@@ -818,12 +819,14 @@ describe.skipIf(!databaseUrl)(
           ).json(),
         );
         clock.advance(420_000);
-        await sendSignedWebhook(app, {
+        const whAdm2 = await sendSignedWebhook(app, {
           eventId: `evt_adm2_${randomUUID()}`,
           type: WebhookEventType.PAYMENT_SUCCEEDED,
           paymentId: pay2.paymentId,
           amountCents: pay2.amountCents,
         });
+        expect(whAdm2.statusCode).toBe(200);
+        expect(WebhookAckResponse.parse(whAdm2.json()).result).toBe(WebhookEventResult.LATE_REFUND);
 
         const o3 = ReserveOrderResponse.parse(
           (
@@ -1095,6 +1098,193 @@ describe.skipIf(!databaseUrl)(
         ).toBe(404);
       } finally {
         await disabledApp.close();
+      }
+    });
+
+    it('rejects anonymous callers with 401 UNAUTHORIZED across protected order, receipt, gift, and admin endpoints', async () => {
+      const clock = new ControllableClock();
+      const app = buildServer({ config: makeConfig(dbUrl), pool, clock, version: '0.1.0' });
+
+      try {
+        const cases: Array<{
+          method: 'GET' | 'POST';
+          url: string;
+          payload?: Record<string, unknown>;
+        }> = [
+          { method: 'POST', url: `/api/orders/${randomUUID()}/checkout` },
+          { method: 'GET', url: '/api/orders' },
+          { method: 'GET', url: `/api/orders/${randomUUID()}` },
+          { method: 'GET', url: '/api/receipts/rcpt_missing_anon' },
+          { method: 'POST', url: '/api/gifts/claim', payload: { token: 'some-token' } },
+          { method: 'GET', url: '/api/admin/orders' },
+        ];
+
+        for (const c of cases) {
+          const res = await app.inject({
+            method: c.method,
+            url: c.url,
+            ...(c.payload ? { payload: c.payload } : {}),
+          });
+          expect(res.statusCode).toBe(401);
+          expect(ErrorBody.parse(res.json()).code).toBe(ErrorCode.UNAUTHORIZED);
+        }
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('handles concurrent double-claim of a gift token as [200, 409 ALREADY_CLAIMED]', async () => {
+      const clock = new ControllableClock();
+      const logChunks: string[] = [];
+      const loggerStream = new Writable({
+        write(chunk, _enc, cb) {
+          logChunks.push(String(chunk));
+          cb();
+        },
+      });
+      const app = buildServer({
+        config: makeConfig(dbUrl, { LOG_LEVEL: 'info' }),
+        pool,
+        clock,
+        version: '0.1.0',
+        loggerStream,
+      });
+
+      try {
+        const adminCookie = await login(app, 'admin', 'admin1234');
+        const p1Cookie = await login(app, 'player1', 'player1234');
+        const p2Cookie = await login(app, 'player2', 'player1234');
+
+        const offer = await createLiveNumberedOffer(app, adminCookie, clock, {
+          title: 'Concurrent Gift Claim Drop',
+          totalStock: 3,
+          perPlayerLimit: 2,
+        });
+
+        const giftRes = await app.inject({
+          method: 'POST',
+          url: `/api/offers/${offer.id}/reserve`,
+          cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+          headers: { 'idempotency-key': randomUUID() },
+          payload: { serials: [1], recipientUsername: 'player2' },
+        });
+        expect(giftRes.statusCode).toBe(201);
+        const giftOrder = ReserveOrderResponse.parse(giftRes.json());
+
+        const payRes = await app.inject({
+          method: 'POST',
+          url: `/api/orders/${giftOrder.orderId}/checkout`,
+          cookies: { [SESSION_COOKIE_NAME]: p1Cookie },
+        });
+        expect(payRes.statusCode).toBe(201);
+        const pay = CheckoutResponse.parse(payRes.json());
+
+        const whRes = await sendSignedWebhook(app, {
+          eventId: `evt_dbl_claim_${randomUUID()}`,
+          type: WebhookEventType.PAYMENT_SUCCEEDED,
+          paymentId: pay.paymentId,
+          amountCents: pay.amountCents,
+        });
+        expect(whRes.statusCode).toBe(200);
+        expect(WebhookAckResponse.parse(whRes.json()).result).toBe(WebhookEventResult.APPLIED);
+
+        const giftLog = logChunks
+          .join('')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+          .find(
+            (entry) => entry.event === 'gift.link_issued' && entry.orderId === giftOrder.orderId,
+          );
+        expect(giftLog).toBeDefined();
+        const rawToken = String(giftLog!.claimUrl).split('/gift/')[1]!;
+
+        const [c1, c2] = await Promise.all([
+          app.inject({
+            method: 'POST',
+            url: '/api/gifts/claim',
+            cookies: { [SESSION_COOKIE_NAME]: p2Cookie },
+            payload: { token: rawToken },
+          }),
+          app.inject({
+            method: 'POST',
+            url: '/api/gifts/claim',
+            cookies: { [SESSION_COOKIE_NAME]: p2Cookie },
+            payload: { token: rawToken },
+          }),
+        ]);
+
+        const sorted = [c1, c2].sort((a, b) => a.statusCode - b.statusCode);
+        expect(sorted.map((r) => r.statusCode)).toEqual([200, 409]);
+        const claimed = ClaimGiftResponse.parse(sorted[0]!.json());
+        expect(claimed.orderId).toBe(giftOrder.orderId);
+        expect(ErrorBody.parse(sorted[1]!.json()).code).toBe(ErrorCode.ALREADY_CLAIMED);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('enforces recipient perPlayerLimit under parallel multi-buyer gift reserves', async () => {
+      const clock = new ControllableClock();
+      const app = buildServer({ config: makeConfig(dbUrl), pool, clock, version: '0.1.0' });
+
+      try {
+        const adminCookie = await login(app, 'admin', 'admin1234');
+        const offer = await createLiveNumberedOffer(app, adminCookie, clock, {
+          title: 'Parallel Multi-Buyer Gift Limit Drop',
+          totalStock: 10,
+          perPlayerLimit: 2,
+        });
+
+        const buyersRes = await app.inject({
+          method: 'POST',
+          url: '/__test/players',
+          headers: { 'x-test-token': TEST_TOKEN },
+          payload: { count: 6, prefix: 'gift_buyer' },
+        });
+        expect(buyersRes.statusCode).toBe(201);
+        const buyers = TestCreatePlayersResponse.parse(buyersRes.json()).players;
+
+        const responses = await Promise.all(
+          buyers.map((buyer) =>
+            app.inject({
+              method: 'POST',
+              url: `/api/offers/${offer.id}/reserve`,
+              cookies: { [SESSION_COOKIE_NAME]: buyer.cookie.split('=')[1]! },
+              headers: { 'idempotency-key': randomUUID() },
+              payload: { quantity: 1, recipientUsername: 'player2' },
+            }),
+          ),
+        );
+
+        expect(responses.every((r) => r.statusCode < 500)).toBe(true);
+        const wins = responses.filter((r) => r.statusCode === 201);
+        const conflicts = responses.filter((r) => r.statusCode === 409);
+
+        expect(wins).toHaveLength(2);
+        expect(conflicts).toHaveLength(4);
+        for (const w of wins) {
+          expect(ReserveOrderResponse.parse(w.json()).isGift).toBe(true);
+        }
+        for (const c of conflicts) {
+          expect(ErrorBody.parse(c.json()).code).toBe(ErrorCode.LIMIT_EXCEEDED);
+        }
+
+        const inv = OfferInvariantsResponse.parse(
+          (
+            await app.inject({
+              method: 'GET',
+              url: `/__test/invariants/${offer.id}`,
+              headers: { 'x-test-token': TEST_TOKEN },
+            })
+          ).json(),
+        );
+        expect(inv.ok).toBe(true);
+        expect(inv.diffs).toEqual([]);
+        expect(inv.recomputed.usageHeld).toBe(2);
+        expect(inv.recomputed.ordersReserved).toBe(2);
+      } finally {
+        await app.close();
       }
     });
   },

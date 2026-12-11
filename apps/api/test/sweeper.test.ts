@@ -206,4 +206,51 @@ describe('ReservationSweeper unit behavior', () => {
     expect(callIdx).toBe(2);
     expect(maxConcurrentRuns).toBe(1);
   });
+
+  it('stop() breaks out of an in-flight candidate batch immediately without processing remaining orders', async () => {
+    const clock = new ControllableClock();
+    const firstOrderGate = createDeferred<{ rows: Array<{ id: string }>; rowCount: number }>();
+    const processedOrderIds: string[] = [];
+
+    const pool = {
+      query: vi.fn(async () => ({
+        rows: [{ id: 'ord-1' }, { id: 'ord-2' }, { id: 'ord-3' }],
+      })),
+      connect: vi.fn(async () => ({
+        query: vi.fn(async (sql: string, params?: unknown[]) => {
+          if (sql.startsWith('BEGIN') || sql.startsWith('COMMIT') || sql.startsWith('ROLLBACK')) {
+            return { rows: [], rowCount: 0 };
+          }
+          if (sql.includes('FROM orders WHERE id = $1')) {
+            const id = String(params?.[0]);
+            processedOrderIds.push(id);
+            if (id === 'ord-1') {
+              return firstOrderGate.promise;
+            }
+            return { rows: [], rowCount: 0 };
+          }
+          return { rows: [], rowCount: 0 };
+        }),
+        release: vi.fn(),
+      })),
+    } as unknown as pg.Pool;
+
+    const sweeper = new ReservationSweeper({
+      pool,
+      clock,
+      logger: { info: vi.fn(), error: vi.fn() },
+    });
+
+    const tickPromise = sweeper.tick();
+    await vi.waitFor(() => {
+      expect(processedOrderIds).toEqual(['ord-1']);
+    });
+
+    const stopPromise = sweeper.stop();
+    firstOrderGate.resolve({ rows: [], rowCount: 0 });
+    await stopPromise;
+    await tickPromise;
+
+    expect(processedOrderIds).toEqual(['ord-1']);
+  });
 });

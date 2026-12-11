@@ -74,14 +74,20 @@ describe('03-webhook-correctness', () => {
       }
       expect(checkout.status).toBe(201);
 
+      const tamperedBeforeEventId = `evt_bad_pre_${randomUUID()}`;
       const succeededEventId = `evt_ok_${randomUUID()}`;
       const failedEventId = `evt_fail_${randomUUID()}`;
-      const tamperedEventId = `evt_bad_${randomUUID()}`;
+      const tamperedAfterEventId = `evt_bad_post_${randomUUID()}`;
 
       const sim = await payments.simulateSync({
         paymentId: checkout.data.paymentId,
         amountCents: checkout.data.amountCents,
         script: [
+          {
+            type: WebhookEventType.PAYMENT_SUCCEEDED,
+            eventId: tamperedBeforeEventId,
+            tamperSignature: true,
+          },
           {
             type: WebhookEventType.PAYMENT_SUCCEEDED,
             eventId: succeededEventId,
@@ -102,7 +108,7 @@ describe('03-webhook-correctness', () => {
           },
           {
             type: WebhookEventType.PAYMENT_SUCCEEDED,
-            eventId: tamperedEventId,
+            eventId: tamperedAfterEventId,
             tamperSignature: true,
           },
         ],
@@ -124,13 +130,17 @@ describe('03-webhook-correctness', () => {
         detail: '3× succeeded + late failed → 1 confirmed; tampered → 401',
       });
 
-      expect(sim.deliveries).toHaveLength(5);
+      expect(sim.deliveries).toHaveLength(6);
       for (const delivery of sim.deliveries) {
         expect(delivery.httpStatus).not.toBeNull();
         expect(delivery.httpStatus!).toBeLessThan(500);
       }
 
-      const [d0, d1, d2, d3, d4] = sim.deliveries;
+      const [dTamperBefore, d0, d1, d2, d3, d4] = sim.deliveries;
+      expect(dTamperBefore?.httpStatus).toBe(401);
+      expect(dTamperBefore?.apiResult).toBe('UNAUTHORIZED');
+      expect(dTamperBefore?.tampered).toBe(true);
+
       expect(d0?.httpStatus).toBe(200);
       expect(d1?.httpStatus).toBe(200);
       expect([d0?.apiResult, d1?.apiResult].sort()).toEqual([
@@ -162,7 +172,13 @@ describe('03-webhook-correctness', () => {
         WebhookEventResult.DUPLICATE,
         WebhookEventResult.IGNORED_STALE,
       ]);
-      expect(order.webhookEvents.some((e) => e.providerEventId === tamperedEventId)).toBe(false);
+      expect(
+        order.webhookEvents.some(
+          (e) =>
+            e.providerEventId === tamperedBeforeEventId ||
+            e.providerEventId === tamperedAfterEventId,
+        ),
+      ).toBe(false);
 
       expect(stock.total).toBe(1);
       expect(stock.available).toBe(0);

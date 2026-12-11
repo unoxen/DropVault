@@ -17,13 +17,9 @@ import { createPool } from '../src/db/pool.js';
 import { seedDatabase } from '../src/db/seed.js';
 import { buildServer } from '../src/http/server.js';
 import { deriveDropState } from '../src/routes/catalog.js';
+import { getTestDatabaseUrl } from './helpers/db-env.js';
 
-const databaseUrl = process.env.DATABASE_URL;
-const requireDb = process.env.CI === 'true' || process.env.REQUIRE_DB === 'true';
-
-if (!databaseUrl && requireDb) {
-  throw new Error('catalog.int.test.ts requires DATABASE_URL when CI=true or REQUIRE_DB=true');
-}
+const databaseUrl = getTestDatabaseUrl('catalog.int.test.ts');
 
 class FixedControllableClock implements Clock {
   private _offsetMs = 0;

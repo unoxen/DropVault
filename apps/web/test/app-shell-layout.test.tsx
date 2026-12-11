@@ -64,6 +64,25 @@ describe('AppShellLayout', () => {
     expect(screen.queryByRole('link', { name: 'Back Office' })).not.toBeInTheDocument();
   });
 
+  it('keeps the current /login path and query on the header Sign in link instead of nesting ?next=%2Flogin', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/auth/me') {
+        return makeJsonResponse(401, {
+          code: 'UNAUTHORIZED',
+          message: 'Authentication required',
+          requestId: 'req-401',
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    renderShell('/login?next=%2Forders');
+
+    const signInLink = await screen.findByRole('link', { name: 'Sign in' });
+    expect(signInLink).toHaveAttribute('href', '/login?next=%2Forders');
+  });
+
   it('hides Back Office link for player role and allows Sign out to clear session', async () => {
     const user = userEvent.setup();
     let loggedIn = true;
